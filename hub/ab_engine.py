@@ -22,6 +22,70 @@ DEFAULT_FRAMEWORKS = [
 ]
 
 
+def _safe_float(value, default=0.0):
+    """Finite float for a stat value; malformed or non-finite uses default."""
+    if isinstance(value, bool) or value is None:
+        return default
+    try:
+        result = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return default
+    return result if math.isfinite(result) else default
+
+
+def _clamped_param(value, low, high, default):
+    """Bandit tuning value clamped to [low, high]; malformed uses default.
+
+    ``POST /api/ab/reset?epsilon=...`` passed its value straight into
+    ``reset_parameters`` with no clamp at all, and the config endpoints
+    clamped with ``max(low, min(high, float(value)))`` -- for NaN that
+    inner ``min`` returns the bound, so NaN silently became the maximum
+    (epsilon 1.0, forever). A non-finite or junk value must fall back to
+    a sane default instead, and finite values keep the documented clamp.
+    """
+    if isinstance(value, bool) or value is None:
+        return default
+    try:
+        result = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return default
+    if not math.isfinite(result):
+        return default
+    return max(low, min(high, result))
+
+
+def _safe_trials(value):
+    """Trial count as a non-negative int; malformed values count as 0."""
+    if isinstance(value, bool) or value is None:
+        return 0
+    try:
+        result = int(value)
+    except (TypeError, ValueError, OverflowError):
+        try:
+            result = int(float(value))
+        except (TypeError, ValueError, OverflowError):
+            return 0
+    return max(0, result)
+
+
+def _arm_stats(stats):
+    """(arm, data) pairs from stats; non-dict stats/arms degrade safely.
+
+    Selectors used to do ``float(data.get(...))`` / ``int(data.get(...))``
+    directly, so an empty stats dict raised ``IndexError`` on
+    ``random.choice([])`` and a malformed arm (non-dict data, a string or
+    non-finite alpha/trials/rate) raised out of selection, turning
+    ``/api/ab/select_framework`` into a 500. Malformed arms now count as
+    unvisited arms with default priors instead.
+    """
+    if not isinstance(stats, dict):
+        return []
+    return [
+        (arm, data if isinstance(data, dict) else {})
+        for arm, data in stats.items()
+    ]
+
+
 class MultiArmedBanditEngine:
     """
     Implements Thompson Sampling, Epsilon-Greedy (with decay), and Upper Confidence Bound (UCB1)
@@ -38,10 +102,10 @@ class MultiArmedBanditEngine:
         contextual_weighting: bool = True
     ):
         # Epsilon rate: random exploration probability
-        self.initial_epsilon = epsilon
-        self.epsilon = epsilon
-        self.decay_rate = decay_rate
-        self.min_epsilon = min_epsilon
+        self.initial_epsilon = _clamped_param(epsilon, 0.0, 1.0, 0.20)
+        self.epsilon = self.initial_epsilon
+        self.decay_rate = _clamped_param(decay_rate, 0.5, 1.0, 0.99)
+        self.min_epsilon = _clamped_param(min_epsilon, 0.0, 1.0, 0.05)
         self.default_method = default_method
         self.contextual_weighting = contextual_weighting
         self.default_frameworks = list(DEFAULT_FRAMEWORKS)
@@ -56,7 +120,10 @@ class MultiArmedBanditEngine:
 
     def reset_parameters(self, epsilon: Optional[float] = None) -> None:
         """Resets exploration parameters and clears manual priors."""
-        self.epsilon = epsilon if epsilon is not None else self.initial_epsilon
+        if epsilon is None:
+            self.epsilon = self.initial_epsilon
+        else:
+            self.epsilon = _clamped_param(epsilon, 0.0, 1.0, self.initial_epsilon)
         self.manual_priors.clear()
 
     async def get_framework_performance(self, session: AsyncSession) -> Dict[str, Dict[str, Any]]:
@@ -139,9 +206,9 @@ class MultiArmedBanditEngine:
         best_score = -1.0
         selected_arm = self.default_frameworks[0]
 
-        for arm, data in stats.items():
-            alpha = max(0.001, float(data.get("alpha", 1.0)))
-            beta = max(0.001, float(data.get("beta", 1.0)))
+        for arm, data in _arm_stats(stats):
+            alpha = max(0.001, _safe_float(data.get("alpha", 1.0), default=1.0))
+            beta = max(0.001, _safe_float(data.get("beta", 1.0), default=1.0))
             # Sample Beta distribution via standard random.betavariate
             try:
                 sampled_val = random.betavariate(alpha, beta)
@@ -160,15 +227,18 @@ class MultiArmedBanditEngine:
         With probability 1 - epsilon, exploit the arm with the highest empirical conversion rate.
         Applies exploration decay automatically on each evaluation.
         """
+        arms = _arm_stats(stats)
+        if not arms:
+            return self.default_frameworks[0]
         if random.random() < self.epsilon:
             self.decay_epsilon()
-            return random.choice(list(stats.keys()))
+            return random.choice([arm for arm, _ in arms])
 
         self.decay_epsilon()
         best_rate = -1.0
         best_arm = self.default_frameworks[0]
-        for arm, data in stats.items():
-            rate = float(data.get("conversion_rate", 0.0))
+        for arm, data in arms:
+            rate = _safe_float(data.get("conversion_rate", 0.0))
             if rate > best_rate:
                 best_rate = rate
                 best_arm = arm
@@ -182,20 +252,23 @@ class MultiArmedBanditEngine:
         Guarantees that unvisited or rarely explored arms are tested early,
         while converging to optimal conversion rates asymptotically.
         """
-        total_trials = sum(int(d.get("trials", 0)) for d in stats.values())
+        arms = _arm_stats(stats)
+        if not arms:
+            return self.default_frameworks[0]
+        total_trials = sum(_safe_trials(d.get("trials", 0)) for _, d in arms)
         if total_trials == 0:
-            return random.choice(list(stats.keys()))
+            return random.choice([arm for arm, _ in arms])
 
         best_score = -1.0
         best_arm = self.default_frameworks[0]
 
-        for arm, data in stats.items():
-            trials = int(data.get("trials", 0))
+        for arm, data in arms:
+            trials = _safe_trials(data.get("trials", 0))
             # Any arm with zero trials receives infinite priority to ensure initial exploration
             if trials == 0:
                 return arm
 
-            mean_reward = float(data.get("conversion_rate", 0.0)) / 100.0
+            mean_reward = _safe_float(data.get("conversion_rate", 0.0)) / 100.0
             exploration_bonus = math.sqrt((2.0 * math.log(total_trials)) / trials)
             ucb_score = mean_reward + exploration_bonus
 
@@ -221,6 +294,16 @@ class MultiArmedBanditEngine:
         - Dwell Time < 3.0s: Fleeting glance. Boost Pattern Interrupt Cold-Open.
         """
         multiplier = 1.0
+
+        # Context values arrive from vision packets / query params; a
+        # non-numeric or non-finite dwell/distance and a non-string
+        # persona must mean "no context", not raise out of selection.
+        if distance_m is not None:
+            distance_m = _safe_float(distance_m, default=None)
+        if dwell_time is not None:
+            dwell_time = _safe_float(dwell_time, default=None)
+        if persona is not None and not isinstance(persona, str):
+            persona = None
 
         if distance_m is not None:
             if distance_m <= 1.2:
@@ -276,7 +359,11 @@ class MultiArmedBanditEngine:
         method = base_method or self.default_method
         affinities: Dict[str, float] = {}
 
-        for arm in stats.keys():
+        arms = _arm_stats(stats)
+        if not arms:
+            return self.default_frameworks[0], affinities
+
+        for arm, _ in arms:
             affinities[arm] = self.calculate_context_affinity(
                 arm, dwell_time=dwell_time, distance_m=distance_m, persona=persona
             )
@@ -284,28 +371,28 @@ class MultiArmedBanditEngine:
         best_score = -1.0
         best_arm = self.default_frameworks[0]
 
-        total_trials = sum(int(d.get("trials", 0)) for d in stats.values())
+        total_trials = sum(_safe_trials(d.get("trials", 0)) for _, d in arms)
 
-        for arm, data in stats.items():
+        for arm, data in arms:
             mult = affinities[arm] if self.contextual_weighting else 1.0
 
             if method == "ucb1":
-                trials = int(data.get("trials", 0))
+                trials = _safe_trials(data.get("trials", 0))
                 if trials == 0:
                     base_val = 1.0
                 else:
-                    mean_reward = float(data.get("conversion_rate", 0.0)) / 100.0
+                    mean_reward = _safe_float(data.get("conversion_rate", 0.0)) / 100.0
                     bonus = math.sqrt((2.0 * math.log(max(1, total_trials))) / trials)
                     base_val = mean_reward + bonus
             elif method == "epsilon_greedy":
                 if random.random() < self.epsilon:
                     base_val = random.random()
                 else:
-                    base_val = float(data.get("conversion_rate", 0.0)) / 100.0
+                    base_val = _safe_float(data.get("conversion_rate", 0.0)) / 100.0
             else:
                 # Default: Thompson sampling
-                alpha = max(0.001, float(data.get("alpha", 1.0)))
-                beta = max(0.001, float(data.get("beta", 1.0)))
+                alpha = max(0.001, _safe_float(data.get("alpha", 1.0), default=1.0))
+                beta = max(0.001, _safe_float(data.get("beta", 1.0), default=1.0))
                 try:
                     base_val = random.betavariate(alpha, beta)
                 except Exception:

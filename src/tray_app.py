@@ -84,7 +84,10 @@ class ServerManager:
     def start_kiosk(self) -> bool:
         if self.is_kiosk_running():
             return True
-        cmd = [sys.executable, "src/main.py"]
+        # Module form: src/main.py imports "src.*", so running it as a
+        # file (sys.path[0]=src/) dies with ModuleNotFoundError. This
+        # matches docker-compose.yml ("python -m src.main").
+        cmd = [sys.executable, "-m", "src.main"]
         self.kiosk_proc = subprocess.Popen(cmd, cwd=self.root_dir)
         return True
 

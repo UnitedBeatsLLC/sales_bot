@@ -7,4 +7,4 @@ ROOT_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
 
 cd "${ROOT_DIR}"
 echo "👁️  Starting Project Sirens Kiosk pipeline..."
-exec python3 src/main.py
+exec python3 -m src.main

@@ -10,6 +10,7 @@ import hashlib
 import hmac
 import json
 import logging
+import math
 import os
 from datetime import datetime, timezone
 from typing import Any, Dict, Optional
@@ -42,15 +43,80 @@ class WebhookManager:
             try:
                 with open(self.config_path, "r", encoding="utf-8") as f:
                     data = json.load(f)
+                if isinstance(data, dict):
                     defaults.update(data)
+                else:
+                    logger.error(
+                        f"Webhook config in {self.config_path} is not an object; using defaults."
+                    )
             except Exception as e:
                 logger.error(f"Error loading webhook config from {self.config_path}: {e}")
         return defaults
 
+    def _configured_events(self):
+        """Subscribed events as a list; a lone string is one event, junk hears none.
+
+        A hand-edited ``config/webhooks.json`` can hold ``null``, a number,
+        or a bare string where ``dispatch_event`` expects a list: ``in``
+        on ``null``/a number raised out of the caller (turning a saved
+        interaction into a 500), and ``in`` on a string did substring
+        matching instead of event matching.
+        """
+        events = self.config.get("events", [])
+        if isinstance(events, str):
+            return [events] if events.strip() else []
+        if isinstance(events, (list, tuple, set)):
+            return [str(e) for e in events if e is not None and str(e).strip()]
+        return []
+
+    def _webhook_enabled(self) -> bool:
+        """Enabled flag as a strict bool; unrecognized shapes stay off.
+
+        A hand-edited ``config/webhooks.json`` can hold the string
+        ``"false"`` (or ``"0"``/``"no"``/``"off"``) where dispatch expects
+        a bool: plain truthiness then dispatched CRM events while the
+        operator believed the relay was disabled. Fail closed, mirroring
+        the mock-vision coercion in ``hub/main.py``/``src/vision.py``:
+        only an explicit true value enables the relay.
+        """
+        value = self.config.get("enabled", False)
+        if isinstance(value, bool):
+            return value
+        if isinstance(value, str):
+            return value.strip().lower() in ("true", "1", "yes", "on")
+        if isinstance(value, (int, float)):
+            return math.isfinite(value) and value != 0
+        return False
+
+    def _configured_url(self) -> str:
+        """Webhook URL as text; a non-string value counts as unconfigured."""
+        url = self.config.get("url", "")
+        return url.strip() if isinstance(url, str) else ""
+
+    def _timeout_seconds(self) -> float:
+        """Dispatch timeout as a positive float; malformed values use 5.0."""
+        raw = self.config.get("timeout_seconds", 5.0)
+        if isinstance(raw, bool):
+            return 5.0
+        try:
+            timeout = float(raw)
+        except (TypeError, ValueError, OverflowError):
+            return 5.0
+        return timeout if math.isfinite(timeout) and timeout > 0 else 5.0
+
     def save_config(self, new_config: Dict[str, Any]) -> None:
         """Persists updated webhook configuration to disk."""
         self.config.update(new_config)
-        os.makedirs(os.path.dirname(self.config_path), exist_ok=True)
+        # Writers must not poison the shared file: FastAPI/pydantic parse
+        # the form/API strings ``nan``/``inf`` into floats without error,
+        # and ``json.dump`` would then write bare ``NaN``/``Infinity``
+        # into ``config/webhooks.json`` (strict parsers reject it) while
+        # a negative timeout would fail every dispatch. Normalize at
+        # this single choke point, mirroring the read-side fallback.
+        self.config["timeout_seconds"] = self._timeout_seconds()
+        config_dir = os.path.dirname(self.config_path)
+        if config_dir:
+            os.makedirs(config_dir, exist_ok=True)
         try:
             with open(self.config_path, "w", encoding="utf-8") as f:
                 json.dump(self.config, f, indent=2)
@@ -59,17 +125,22 @@ class WebhookManager:
 
     def sign_payload(self, payload_bytes: bytes, secret: str) -> str:
         """Generates HMAC-SHA256 signature string for outbound payload verification."""
-        if not secret:
+        if isinstance(secret, bytes):
+            key = secret
+        elif isinstance(secret, str):
+            key = secret.encode("utf-8")
+        else:
             return ""
-        return hmac.new(secret.encode("utf-8"), payload_bytes, hashlib.sha256).hexdigest()
+        if not key:
+            return ""
+        return hmac.new(key, payload_bytes, hashlib.sha256).hexdigest()
 
     async def dispatch_event(self, event_type: str, data: Dict[str, Any]) -> bool:
         """Schedules asynchronous dispatch of an event payload if webhooks are enabled."""
-        if not self.config.get("enabled", False) or not self.config.get("url"):
+        if not self._webhook_enabled() or not self._configured_url():
             return False
 
-        configured_events = self.config.get("events", [])
-        if event_type not in configured_events:
+        if event_type not in self._configured_events():
             return False
 
         payload = {
@@ -84,9 +155,9 @@ class WebhookManager:
 
     async def _send_http_request(self, payload: Dict[str, Any]) -> bool:
         """Executes HTTP POST request in an executor thread with timeout and HMAC signature."""
-        url = self.config.get("url", "")
+        url = self._configured_url()
         secret = self.config.get("secret", "")
-        timeout = float(self.config.get("timeout_seconds", 5.0))
+        timeout = self._timeout_seconds()
 
         if not url:
             return False

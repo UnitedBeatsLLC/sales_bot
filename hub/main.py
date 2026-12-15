@@ -2,6 +2,7 @@ import sys
 import os
 import json
 import datetime
+import math
 
 # Ensure project root is in sys.path so we can import src modules globally
 sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
@@ -13,7 +14,7 @@ import csv
 from typing import List, Optional
 from fastapi import FastAPI, Request, Form, Depends, HTTPException, status, WebSocket, WebSocketDisconnect, Response
 from fastapi.security import HTTPBasic, HTTPBasicCredentials
-from fastapi.responses import HTMLResponse
+from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
 import secrets
 from fastapi.templating import Jinja2Templates
 from pydantic import BaseModel
@@ -23,7 +24,36 @@ from .database import get_db, init_db, Interaction
 from .ab_engine import bandit_engine
 from .webhooks import webhook_manager
 
-app = FastAPI(title="Project Sirens Dashboard")
+
+class ConnectionManager:
+    """Manages active WebSocket connections for broadcasting real-time dashboard events."""
+    def __init__(self):
+        self.active_connections: List[WebSocket] = []
+
+    async def connect(self, websocket: WebSocket):
+        await websocket.accept()
+        self.active_connections.append(websocket)
+
+    def disconnect(self, websocket: WebSocket):
+        if websocket in self.active_connections:
+            self.active_connections.remove(websocket)
+
+    async def broadcast(self, message: dict):
+        for connection in list(self.active_connections):
+            try:
+                await connection.send_json(message)
+            except Exception:
+                self.disconnect(connection)
+
+
+ws_manager = ConnectionManager()
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    await init_db()
+    yield
+
+app = FastAPI(title="Project Sirens Dashboard", lifespan=lifespan)
 security = HTTPBasic()
 
 def get_current_username(credentials: HTTPBasicCredentials = Depends(security)):
@@ -37,13 +67,84 @@ def get_current_username(credentials: HTTPBasicCredentials = Depends(security)):
         )
     return credentials.username
 
-@app.on_event("startup")
-async def on_startup():
-    await init_db()
-
 os.makedirs("hub/templates", exist_ok=True)
 
 templates = Jinja2Templates(directory="hub/templates")
+
+def _bandit_insights_for_framework(framework_stats, fw_target):
+    """Build LLM bandit insights from percent-valued framework stats.
+
+    get_framework_performance() returns conversion_rate/ci_lower/ci_upper
+    already as percents (0-100); do not rescale them.
+    """
+    if not isinstance(framework_stats, dict):
+        framework_stats = {}
+    target_stats = framework_stats.get(fw_target, {}) or {}
+    if not isinstance(target_stats, dict):
+        target_stats = {}
+
+    def _safe_percent(value):
+        # Mirror hub/ab_engine._safe_float: bools, non-finite values, and
+        # values too large for float() must degrade to 0.0, not render
+        # as nan%/inf% in the confidence interval or raise OverflowError
+        # out of simulate_detection and drop all bandit insights.
+        if isinstance(value, bool) or value is None:
+            return 0.0
+        try:
+            result = float(value)
+        except (TypeError, ValueError, OverflowError):
+            return 0.0
+        return result if math.isfinite(result) else 0.0
+
+    win_rate = _safe_percent(target_stats.get("conversion_rate", 0.0))
+    ci_lower = _safe_percent(target_stats.get("ci_lower", 0.0))
+    ci_upper = _safe_percent(target_stats.get("ci_upper", 0.0))
+    return {
+        "recommended_framework": fw_target,
+        "win_rate": win_rate,
+        "guidance": f"Bandit optimization active with empirical win rate {win_rate:.1f}%. Prioritize high-conversion value hooks.",
+        "confidence_interval": f"[{ci_lower:.1f}% - {ci_upper:.1f}%]"
+    }
+
+def _clamp_bandit_param(value, low, high, current):
+    """Bandit form/API value clamped to [low, high]; malformed keeps current.
+
+    The config endpoints clamped with ``max(low, min(high, float(v)))``;
+    for NaN the inner ``min`` returns the bound, so a submitted ``nan``
+    silently became the maximum (e.g. epsilon 1.0). Non-finite, bool, or
+    junk values must leave the running value untouched instead.
+    """
+    if isinstance(value, bool) or value is None:
+        return current
+    try:
+        result = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return current
+    return max(low, min(high, result)) if math.isfinite(result) else current
+
+
+def _validated_price(value, label, maximum=None):
+    """Form price as a finite, non-negative float; junk raises ValueError.
+
+    FastAPI parses the form strings ``nan``/``inf`` into floats without
+    error, and ``json.dump`` then writes bare ``NaN``/``Infinity`` into
+    ``config/inventory.json``: strict JSON parsers reject the file, and
+    the LLM prompt (which dumps inventory verbatim) renders ``nan%``
+    discounts. Readers already degrade non-finite prices to 0, but the
+    write itself must not poison the shared config; the caller's error
+    page surfaces the rejection and the file stays untouched. Discounts
+    are additionally capped at 100%.
+    """
+    if isinstance(value, bool) or value is None:
+        raise ValueError(f"{label} must be a finite, non-negative number.")
+    try:
+        result = float(value)
+    except (TypeError, ValueError, OverflowError):
+        raise ValueError(f"{label} must be a finite, non-negative number.") from None
+    if not math.isfinite(result) or result < 0 or (maximum is not None and result > maximum):
+        raise ValueError(f"{label} must be a finite, non-negative number.")
+    return result
+
 
 def get_config_path(filename):
     if os.path.exists(f"config/{filename}"):
@@ -51,6 +152,90 @@ def get_config_path(filename):
     elif os.path.exists(f"../config/{filename}"):
         return f"../config/{filename}"
     return f"../config/{filename}"
+
+def _ensure_config_dict(data, fallback):
+    """Loaded config as a dict; a non-object JSON document degrades to fallback."""
+    return data if isinstance(data, dict) else dict(fallback)
+
+def _mutable_config_list(config, key):
+    """List stored under key, replaced with [] in place when it is not a list.
+
+    A hand-edited config can hold a string or dict where the writers expect
+    a list: appending then crashes, and filtering a string silently splits
+    it into characters. Degrading to an empty list lets the write proceed
+    and repairs the shape on save. Corrupt (unparseable) JSON is untouched:
+    it still raises in the caller and surfaces as an error page.
+    """
+    value = config.get(key)
+    if not isinstance(value, list):
+        value = []
+        config[key] = value
+    return value
+
+def _camera_index():
+    """Camera index as text: system_config CAMERA_INDEX, else env, else 0.
+
+    The dashboard header and settings form render ``camera_index`` and
+    ``/api/status`` reports it, but ``read_root`` never put it in the
+    template context, so the live-mode badge showed ``Cam ()`` and the
+    settings field was always blank.
+    """
+    camera_index = os.getenv("CAMERA_INDEX", "0")
+    sys_config_path = get_config_path("system_config.json")
+    if os.path.exists(sys_config_path):
+        try:
+            with open(sys_config_path, "r") as f:
+                cfg = _ensure_config_dict(json.load(f), {})
+            cfg_camera = cfg.get("CAMERA_INDEX")
+            if cfg_camera is not None:
+                camera_index = cfg_camera
+        except Exception:
+            pass
+    return str(camera_index)
+
+
+def _mock_vision_enabled(value):
+    """Mock-vision flag as a bool, mirroring src/vision.py.
+
+    ``USE_MOCK_VISION`` arrives as an env string or as the raw
+    ``config/system_config.json`` value, so a hand-edited config can
+    hold JSON ``true``/``false`` or ``1``/``0`` where the dashboard
+    expected only ``"True"``/``"False"``. Comparing the raw value
+    against ``"True"`` then reported Live mode while the vision loop
+    (which coerces the same shapes) was actually running mock mode.
+    """
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        return value.strip().lower() in ("true", "1", "yes", "on")
+    if isinstance(value, (int, float)):
+        return value != 0
+    return False
+
+
+def _use_mock_vision():
+    """Canonical "True"/"False" mock-vision flag for the dashboard.
+
+    Resolution matches the vision loop (src/llm_client.py
+    get_system_config): the env value is the default and a saved
+    ``config/system_config.json`` value wins when present. read_root
+    used to read only the env, so after a restart the dashboard
+    badge and settings select disagreed with both /api/status and
+    the mode vision was actually running.
+    """
+    value = os.getenv("USE_MOCK_VISION", "True")
+    sys_config_path = get_config_path("system_config.json")
+    if os.path.exists(sys_config_path):
+        try:
+            with open(sys_config_path, "r") as f:
+                cfg = _ensure_config_dict(json.load(f), {})
+            cfg_value = cfg.get("USE_MOCK_VISION")
+            if cfg_value is not None:
+                value = cfg_value
+        except Exception:
+            pass
+    return "True" if _mock_vision_enabled(value) else "False"
+
 
 class InteractionCreate(BaseModel):
     attributes: str
@@ -110,24 +295,28 @@ async def read_root(request: Request, simulated_response: str = "", error_messag
         inv_path = get_config_path("inventory.json")
         if inv_path:
             with open(inv_path, "r") as f:
-                inv = json.load(f)
+                inv = _ensure_config_dict(json.load(f), {})
                 store_name = inv.get("store_name", "")
-                items = inv.get("items", [])
-                promotions = inv.get("promotions", [])
+                items = _mutable_config_list(inv, "items")
+                promotions = _mutable_config_list(inv, "promotions")
+    except Exception as e:
+        print(f"Error loading config: {e}")
+        error_message = f"Failed to load configurations: {e}"
 
+    try:
         pm_path = get_config_path("prompt_modifiers.json")
         if pm_path:
             with open(pm_path, "r") as f:
-                pm = json.load(f)
+                pm = _ensure_config_dict(json.load(f), {})
                 sales_framework = pm.get("sales_framework", "")
-                tactics_enforced = pm.get("tactics_enforced", [])
-                constraints = pm.get("constraints", [])
+                tactics_enforced = _mutable_config_list(pm, "tactics_enforced")
+                constraints = _mutable_config_list(pm, "constraints")
     except Exception as e:
         print(f"Error loading config: {e}")
         error_message = f"Failed to load configurations: {e}"
 
     openai_api_key = os.getenv("OPENAI_API_KEY", "")
-    use_mock_vision = os.getenv("USE_MOCK_VISION", "True")
+    use_mock_vision = _use_mock_vision()
 
     query = select(Interaction).order_by(Interaction.timestamp.desc()).limit(10)
     result = await db.execute(query)
@@ -135,7 +324,7 @@ async def read_root(request: Request, simulated_response: str = "", error_messag
 
     # Generate Chart Data
     import datetime
-    today = datetime.datetime.utcnow().date()
+    today = datetime.datetime.now(datetime.UTC).date()
     dates = [(today - datetime.timedelta(days=i)) for i in range(7)]
     dates.reverse() # past to present
 
@@ -166,11 +355,11 @@ async def read_root(request: Request, simulated_response: str = "", error_messag
     bandit_stats = await bandit_engine.get_framework_performance(db)
 
     return templates.TemplateResponse(request=request, name="index.html", context={
-        "chart_labels": json.dumps(chart_labels),
-        "chart_data": json.dumps(chart_data),
-        "framework_labels": json.dumps(framework_labels),
-        "framework_totals": json.dumps(framework_totals),
-        "framework_leads": json.dumps(framework_leads),
+        "chart_labels": chart_labels,
+        "chart_data": chart_data,
+        "framework_labels": framework_labels,
+        "framework_totals": framework_totals,
+        "framework_leads": framework_leads,
         "store_name": store_name,
         "items": items,
         "promotions": promotions,
@@ -179,6 +368,7 @@ async def read_root(request: Request, simulated_response: str = "", error_messag
         "constraints": constraints,
         "openai_api_key": openai_api_key,
         "use_mock_vision": use_mock_vision,
+        "camera_index": _camera_index(),
         "simulated_response": simulated_response,
         "interactions": interactions,
         "bandit_stats": bandit_stats,
@@ -196,16 +386,22 @@ async def read_root(request: Request, simulated_response: str = "", error_messag
 from fastapi.responses import RedirectResponse
 
 @app.post("/update_system_config")
-async def update_system_config(request: Request, openai_api_key: str = Form(""), use_mock_vision: str = Form("True"), db: AsyncSession = Depends(get_db), username: str = Depends(get_current_username)):
+async def update_system_config(request: Request, openai_api_key: str = Form(""), use_mock_vision: str = Form("True"), camera_index: Optional[str] = Form(None), db: AsyncSession = Depends(get_db), username: str = Depends(get_current_username)):
     os.environ["OPENAI_API_KEY"] = openai_api_key
     os.environ["USE_MOCK_VISION"] = use_mock_vision
+    # The form's camera field was ignored and the save below rewrote
+    # system_config.json with only two keys, so a configured
+    # CAMERA_INDEX was silently dropped on every settings save.
+    effective_camera_index = _camera_index() if camera_index is None else str(camera_index)
+    os.environ["CAMERA_INDEX"] = effective_camera_index
 
     # Save system configs to a shared file so the Kiosk container can read them
     try:
         sys_config_path = get_config_path("system_config.json")
         sys_config = {
             "OPENAI_API_KEY": openai_api_key,
-            "USE_MOCK_VISION": use_mock_vision
+            "USE_MOCK_VISION": use_mock_vision,
+            "CAMERA_INDEX": effective_camera_index
         }
         with open(sys_config_path, "w") as f:
             json.dump(sys_config, f, indent=2)
@@ -222,7 +418,7 @@ async def update_settings(request: Request, store_name: str = Form(...), sales_f
         inv = {"store_name": store_name, "items": []}
         if os.path.exists(inv_path):
             with open(inv_path, "r") as f:
-                inv = json.load(f)
+                inv = _ensure_config_dict(json.load(f), inv)
         inv["store_name"] = store_name
         with open(inv_path, "w") as f:
             json.dump(inv, f, indent=2)
@@ -231,7 +427,7 @@ async def update_settings(request: Request, store_name: str = Form(...), sales_f
         pm = {"sales_framework": sales_framework, "tactics_enforced": [], "constraints": []}
         if os.path.exists(pm_path):
             with open(pm_path, "r") as f:
-                pm = json.load(f)
+                pm = _ensure_config_dict(json.load(f), pm)
         pm["sales_framework"] = sales_framework
         with open(pm_path, "w") as f:
             json.dump(pm, f, indent=2)
@@ -248,9 +444,13 @@ async def delete_item(request: Request, product_name: str = Form(...), db: Async
         inv_path = get_config_path("inventory.json")
         if os.path.exists(inv_path):
             with open(inv_path, "r") as f:
-                inv = json.load(f)
+                inv = _ensure_config_dict(json.load(f), {"store_name": "", "items": []})
 
-            inv["items"] = [item for item in inv.get("items", []) if item.get("product_name") != product_name]
+            items = _mutable_config_list(inv, "items")
+            inv["items"] = [
+                item for item in items
+                if not (isinstance(item, dict) and item.get("product_name") == product_name)
+            ]
 
             with open(inv_path, "w") as f:
                 json.dump(inv, f, indent=2)
@@ -267,14 +467,14 @@ async def add_item(request: Request, product_name: str = Form(...), price_usd: f
         inv = {"store_name": "", "items": []}
         if os.path.exists(inv_path):
             with open(inv_path, "r") as f:
-                inv = json.load(f)
+                inv = _ensure_config_dict(json.load(f), inv)
 
         new_item = {
             "product_name": product_name,
-            "price_usd": price_usd,
+            "price_usd": _validated_price(price_usd, "price_usd"),
             "unique_selling_points": [usp.strip() for usp in usps.split(",") if usp.strip()]
         }
-        inv["items"].append(new_item)
+        _mutable_config_list(inv, "items").append(new_item)
 
         with open(inv_path, "w") as f:
             json.dump(inv, f, indent=2)
@@ -301,19 +501,18 @@ async def add_promotion(
         inv = {"store_name": "", "items": [], "promotions": []}
         if os.path.exists(inv_path):
             with open(inv_path, "r") as f:
-                inv = json.load(f)
+                inv = _ensure_config_dict(json.load(f), inv)
 
-        if "promotions" not in inv or not isinstance(inv["promotions"], list):
-            inv["promotions"] = []
+        promotions = _mutable_config_list(inv, "promotions")
 
         new_promo = {
             "rule_name": rule_name.strip(),
-            "discount_percent": float(discount_percent),
+            "discount_percent": _validated_price(discount_percent, "discount_percent", maximum=100.0),
             "trigger_type": trigger_type.strip(),
             "threshold": threshold.strip(),
             "description": description.strip()
         }
-        inv["promotions"].append(new_promo)
+        promotions.append(new_promo)
 
         with open(inv_path, "w") as f:
             json.dump(inv, f, indent=2)
@@ -335,10 +534,11 @@ async def delete_promotion(
         inv_path = get_config_path("inventory.json")
         if os.path.exists(inv_path):
             with open(inv_path, "r") as f:
-                inv = json.load(f)
+                inv = _ensure_config_dict(json.load(f), {"store_name": "", "items": []})
 
-            if "promotions" in inv and 0 <= promo_index < len(inv["promotions"]):
-                inv["promotions"].pop(promo_index)
+            promotions = inv.get("promotions")
+            if isinstance(promotions, list) and 0 <= promo_index < len(promotions):
+                promotions.pop(promo_index)
 
             with open(inv_path, "w") as f:
                 json.dump(inv, f, indent=2)
@@ -354,10 +554,11 @@ async def delete_tactic(request: Request, tactic: str = Form(...), db: AsyncSess
         pm_path = get_config_path("prompt_modifiers.json")
         if os.path.exists(pm_path):
             with open(pm_path, "r") as f:
-                pm = json.load(f)
+                pm = _ensure_config_dict(json.load(f), {"sales_framework": "", "tactics_enforced": [], "constraints": []})
 
             if "tactics_enforced" in pm:
-                pm["tactics_enforced"] = [t for t in pm["tactics_enforced"] if t != tactic]
+                tactics = _mutable_config_list(pm, "tactics_enforced")
+                pm["tactics_enforced"] = [t for t in tactics if t != tactic]
 
             with open(pm_path, "w") as f:
                 json.dump(pm, f, indent=2)
@@ -374,10 +575,11 @@ async def add_tactic(request: Request, tactic: str = Form(...), db: AsyncSession
         pm = {"sales_framework": "", "tactics_enforced": [], "constraints": []}
         if os.path.exists(pm_path):
             with open(pm_path, "r") as f:
-                pm = json.load(f)
+                pm = _ensure_config_dict(json.load(f), pm)
 
-        if tactic.strip() not in pm.get("tactics_enforced", []):
-            pm.setdefault("tactics_enforced", []).append(tactic.strip())
+        tactics = _mutable_config_list(pm, "tactics_enforced")
+        if tactic.strip() not in tactics:
+            tactics.append(tactic.strip())
 
         with open(pm_path, "w") as f:
             json.dump(pm, f, indent=2)
@@ -393,10 +595,11 @@ async def delete_constraint(request: Request, constraint: str = Form(...), db: A
         pm_path = get_config_path("prompt_modifiers.json")
         if os.path.exists(pm_path):
             with open(pm_path, "r") as f:
-                pm = json.load(f)
+                pm = _ensure_config_dict(json.load(f), {"sales_framework": "", "tactics_enforced": [], "constraints": []})
 
             if "constraints" in pm:
-                pm["constraints"] = [c for c in pm["constraints"] if c != constraint]
+                constraints = _mutable_config_list(pm, "constraints")
+                pm["constraints"] = [c for c in constraints if c != constraint]
 
             with open(pm_path, "w") as f:
                 json.dump(pm, f, indent=2)
@@ -413,10 +616,11 @@ async def add_constraint(request: Request, constraint: str = Form(...), db: Asyn
         pm = {"sales_framework": "", "tactics_enforced": [], "constraints": []}
         if os.path.exists(pm_path):
             with open(pm_path, "r") as f:
-                pm = json.load(f)
+                pm = _ensure_config_dict(json.load(f), pm)
 
-        if constraint.strip() not in pm.get("constraints", []):
-            pm.setdefault("constraints", []).append(constraint.strip())
+        constraints = _mutable_config_list(pm, "constraints")
+        if constraint.strip() not in constraints:
+            constraints.append(constraint.strip())
 
         with open(pm_path, "w") as f:
             json.dump(pm, f, indent=2)
@@ -479,6 +683,20 @@ async def submit_feedback(request: Request, interaction_id: int, feedback_score:
     return RedirectResponse(url="/", status_code=status.HTTP_303_SEE_OTHER)
 
 
+@app.websocket("/ws/events")
+async def websocket_events_endpoint(websocket: WebSocket):
+    """Real-time event stream for connected dashboard sessions."""
+    await ws_manager.connect(websocket)
+    try:
+        while True:
+            # Keep connection alive; accept client pings/messages
+            await websocket.receive_text()
+    except WebSocketDisconnect:
+        ws_manager.disconnect(websocket)
+    except Exception:
+        ws_manager.disconnect(websocket)
+
+
 @app.post("/simulate_detection")
 async def simulate_detection(
     request: Request,
@@ -512,17 +730,7 @@ async def simulate_detection(
             effective_framework = framework_selection.strip()
 
         fw_target = effective_framework or "Pattern Interrupt Cold-Open"
-        target_stats = framework_stats.get(fw_target, {})
-        win_rate = target_stats.get("win_rate", 0.0) * 100.0
-        ci_lower = target_stats.get("ci_lower", 0.0) * 100.0
-        ci_upper = target_stats.get("ci_upper", 0.0) * 100.0
-
-        bandit_insights = {
-            "recommended_framework": fw_target,
-            "win_rate": win_rate,
-            "guidance": f"Bandit optimization active with empirical win rate {win_rate:.1f}%. Prioritize high-conversion value hooks.",
-            "confidence_interval": f"[{ci_lower:.1f}% - {ci_upper:.1f}%]"
-        }
+        bandit_insights = _bandit_insights_for_framework(framework_stats, fw_target)
     except Exception as e:
         print(f"Error extracting bandit performance metrics: {e}")
         if framework_selection.strip() and framework_selection != "auto":
@@ -554,18 +762,16 @@ async def simulate_detection(
 @app.get("/api/status")
 async def get_server_status(username: str = Depends(get_current_username)):
     """Returns the operational status of the Hub, database, and system configs."""
-    use_mock_vision = os.getenv("USE_MOCK_VISION", "True")
+    use_mock_vision = _use_mock_vision()
     openai_key = os.getenv("OPENAI_API_KEY", "")
-    camera_index = os.getenv("CAMERA_INDEX", "0")
+    camera_index = _camera_index()
 
     sys_config_path = get_config_path("system_config.json")
     if os.path.exists(sys_config_path):
         try:
             with open(sys_config_path, "r") as f:
-                cfg = json.load(f)
-                use_mock_vision = cfg.get("USE_MOCK_VISION", use_mock_vision)
+                cfg = _ensure_config_dict(json.load(f), {})
                 openai_key = cfg.get("OPENAI_API_KEY", openai_key)
-                camera_index = cfg.get("CAMERA_INDEX", camera_index)
         except Exception:
             pass
 
@@ -575,9 +781,9 @@ async def get_server_status(username: str = Depends(get_current_username)):
     if os.path.exists(inv_path):
         try:
             with open(inv_path, "r") as f:
-                inv = json.load(f)
-                item_count = len(inv.get("items", []))
-                promotions_count = len(inv.get("promotions", []))
+                inv = _ensure_config_dict(json.load(f), {})
+                item_count = len(_mutable_config_list(inv, "items"))
+                promotions_count = len(_mutable_config_list(inv, "promotions"))
         except Exception:
             pass
 
@@ -595,7 +801,7 @@ async def get_server_status(username: str = Depends(get_current_username)):
         "status": "healthy",
         "service": "Project Sirens Hub",
         "version": version,
-        "mock_vision": str(use_mock_vision).lower() == "true",
+        "mock_vision": _mock_vision_enabled(use_mock_vision),
         "camera_index": str(camera_index),
         "has_openai_key": bool(openai_key),
         "inventory_item_count": item_count,
@@ -662,11 +868,11 @@ async def configure_ab_bandit(
 ):
     """Dynamically reconfigures multi-armed bandit algorithmic parameters."""
     if payload.epsilon is not None:
-        bandit_engine.epsilon = max(0.0, min(1.0, float(payload.epsilon)))
+        bandit_engine.epsilon = _clamp_bandit_param(payload.epsilon, 0.0, 1.0, bandit_engine.epsilon)
     if payload.decay_rate is not None:
-        bandit_engine.decay_rate = max(0.5, min(1.0, float(payload.decay_rate)))
+        bandit_engine.decay_rate = _clamp_bandit_param(payload.decay_rate, 0.5, 1.0, bandit_engine.decay_rate)
     if payload.min_epsilon is not None:
-        bandit_engine.min_epsilon = max(0.0, min(1.0, float(payload.min_epsilon)))
+        bandit_engine.min_epsilon = _clamp_bandit_param(payload.min_epsilon, 0.0, 1.0, bandit_engine.min_epsilon)
     if payload.default_method is not None:
         if payload.default_method in ["thompson", "epsilon_greedy", "ucb1"]:
             bandit_engine.default_method = payload.default_method
@@ -716,9 +922,9 @@ async def update_ab_config_form(
     username: str = Depends(get_current_username)
 ):
     """UI form endpoint to update bandit algorithm hyperparameters."""
-    bandit_engine.epsilon = max(0.0, min(1.0, float(epsilon)))
-    bandit_engine.decay_rate = max(0.5, min(1.0, float(decay_rate)))
-    bandit_engine.min_epsilon = max(0.0, min(1.0, float(min_epsilon)))
+    bandit_engine.epsilon = _clamp_bandit_param(epsilon, 0.0, 1.0, bandit_engine.epsilon)
+    bandit_engine.decay_rate = _clamp_bandit_param(decay_rate, 0.5, 1.0, bandit_engine.decay_rate)
+    bandit_engine.min_epsilon = _clamp_bandit_param(min_epsilon, 0.0, 1.0, bandit_engine.min_epsilon)
     bandit_engine.contextual_weighting = (contextual_weighting == "on" or contextual_weighting == "true")
     if default_method in ["thompson", "epsilon_greedy", "ucb1"]:
         bandit_engine.default_method = default_method
@@ -832,7 +1038,9 @@ async def update_webhook_config(config_in: WebhookConfigUpdate, username: str = 
         "url": config_in.url,
         "secret": config_in.secret or "",
         "events": config_in.events or ["NEW_INTERACTION", "LEAD_QUALIFIED"],
-        "timeout_seconds": config_in.timeout_seconds or 5.0
+        # Not ``or 5.0``: nan is truthy and would slip through. The
+        # manager normalizes non-finite/negative timeouts to 5.0 on save.
+        "timeout_seconds": config_in.timeout_seconds if config_in.timeout_seconds is not None else 5.0
     })
     return {"status": "success", "config": webhook_manager.config}
 

@@ -4,7 +4,7 @@ logger = get_logger(__name__)
 import os
 import asyncio
 import sys
-from src.vision import process_video_stream
+from src.vision import start_vision_loop
 from src.llm_client import handle_events
 from src.audio_output import process_audio_chunks
 from src.audio_input import process_audio_input
@@ -31,8 +31,11 @@ async def main():
 
     logger.info(f"Starting Project Sirens Orchestrator in {args.mode.upper()} mode...")
 
-    video_source = (
-        int(args.video_source) if args.video_source.isdigit() else args.video_source
+    # Kept for CLI compatibility; the vision loop owns its camera binding.
+    _ = int(args.video_source) if args.video_source.isdigit() else args.video_source
+
+    redis_url = os.getenv(
+        "REDIS_URL", f"redis://{os.getenv('REDIS_HOST', 'localhost')}:6379"
     )
 
     tasks = []
@@ -40,7 +43,7 @@ async def main():
     if args.mode in ["all", "edge"]:
         tasks.extend(
             [
-                process_video_stream(video_source=video_source),
+                start_vision_loop(redis_url),
                 handle_events(),
                 process_audio_chunks(),
                 process_audio_input(),
@@ -70,7 +73,10 @@ if __name__ == "__main__":
         main_task.cancel()
 
     for sig in (signal.SIGINT, signal.SIGTERM):
-        loop.add_signal_handler(sig, shutdown_signal)
+        try:
+            loop.add_signal_handler(sig, shutdown_signal)
+        except (NotImplementedError, RuntimeError):
+            pass  # Windows event loops have no Unix signal handlers.
 
     try:
         loop.run_until_complete(main_task)

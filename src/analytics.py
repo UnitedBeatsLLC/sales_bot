@@ -3,6 +3,7 @@ from src.logger import get_logger
 logger = get_logger(__name__)
 import asyncio
 import json
+import math
 import sqlite3
 import os
 import redis.asyncio as redis
@@ -12,8 +13,26 @@ r = redis.Redis(host=os.environ.get("REDIS_HOST", "localhost"), port=6379, db=0)
 
 DB_FILE = "data/analytics.db"
 
+# Vision publishes plain "CUSTOMER_DETECTED" (src/vision.py) while the
+# benchmark and hub tests publish "CUSTOMER_DETECTED:<NODE_ID>"; listen
+# for both shapes so real detections reach the funnel either way.
+FUNNEL_CHANNEL_PATTERNS = (
+    "CUSTOMER_DETECTED",
+    "CUSTOMER_DETECTED:*",
+    "CUSTOMER_REPLY:*",
+    "CUSTOMER_CONVERTED:*",
+    "CUSTOMER_OBJECTION:*",
+)
+
+
+def _ensure_db_dir():
+    parent = os.path.dirname(DB_FILE)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+
 
 def init_db():
+    _ensure_db_dir()
     conn = sqlite3.connect(DB_FILE)
     cursor = conn.cursor()
     cursor.execute("""
@@ -43,7 +62,105 @@ def init_db():
     conn.close()
 
 
+def _parse_event_payload(raw):
+    """Decode a Redis payload to a dict, or None when it is not a JSON object."""
+    try:
+        data = json.loads(raw)
+    except (ValueError, TypeError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def _channel_name(raw):
+    """Channel name as text, or None when it is not valid UTF-8 text.
+
+    Redis clients with ``decode_responses=True`` (and test fakes) deliver
+    ``str`` channels and payloads, while the default client delivers
+    ``bytes``. Calling ``.decode`` on a ``str`` raised per message, so
+    every funnel event was logged as unprocessable and skipped.
+    """
+    if isinstance(raw, str):
+        return raw
+    try:
+        return raw.decode("utf-8")
+    except (UnicodeDecodeError, AttributeError, TypeError):
+        return None
+
+
+def _coerce_session_id(value):
+    """Session id as an int; unusable ids degrade to 0.
+
+    Payload ids arrive as decoded JSON, so a producer can send a numeric
+    string, a float, a bool, or a nested object where the funnel expects
+    an int. Binding a dict or list into sqlite raised InterfaceError and
+    the whole (otherwise valid) funnel event was skipped, and a bool or
+    text id silently split one customer across rows. Mirrors the tracker
+    id coercion in src/vision.py: bools and junk count as no id.
+    """
+    if isinstance(value, bool) or value is None:
+        return 0
+    if isinstance(value, int):
+        return value
+    if isinstance(value, float):
+        return int(value) if value.is_integer() else 0
+    if isinstance(value, str):
+        text = value.strip()
+        if not text:
+            return 0
+        try:
+            return int(text)
+        except ValueError:
+            pass
+        try:
+            number = float(text)
+        except ValueError:
+            return 0
+        return int(number) if number.is_integer() else 0
+    return 0
+
+
+def _detection_session_id(data):
+    """Session id from a detection payload: nested metadata wins, else top-level id."""
+    metadata = data.get("metadata")
+    if isinstance(metadata, dict) and metadata.get("id") is not None:
+        return _coerce_session_id(metadata.get("id"))
+    return _coerce_session_id(data.get("id", 0))
+
+
+def _funnel_text(value, default=""):
+    """Funnel text as a string; unusable values degrade to default.
+
+    Payload ``text``/``strategy`` arrive as decoded JSON, so a producer
+    can send a dict or list where the funnel expects text. Binding those
+    into sqlite raised InterfaceError and the whole (otherwise valid)
+    funnel event was skipped, mirroring the session-id bug that
+    ``_coerce_session_id`` fixed. Plain numbers keep their text form;
+    bools, None, non-finite numbers, and containers use the default.
+    """
+    if isinstance(value, str):
+        return value
+    if isinstance(value, bool) or value is None:
+        return default
+    if isinstance(value, int):
+        return str(value)
+    if isinstance(value, float):
+        return str(value) if math.isfinite(value) else default
+    return default
+
+
+def _detection_strategy(data):
+    """Strategy from a detection payload; DEFAULT unless metadata is a dict."""
+    metadata = data.get("metadata")
+    if isinstance(metadata, dict):
+        strategy = _funnel_text(metadata.get("strategy", "DEFAULT"), "DEFAULT")
+        return strategy if strategy.strip() else "DEFAULT"
+    return "DEFAULT"
+
+
 def update_funnel(session_id, node_id, status, last_message="", strategy=""):
+    last_message = _funnel_text(last_message)
+    strategy = _funnel_text(strategy)
+    _ensure_db_dir()
     conn = sqlite3.connect(DB_FILE)
     cursor = conn.cursor()
     timestamp = datetime.now().isoformat()
@@ -88,29 +205,33 @@ async def process_analytics():
     try:
         pubsub = r.pubsub()
         # Subscribe to all node events using psubscribe
-        await pubsub.psubscribe(
-            "CUSTOMER_DETECTED:*",
-            "CUSTOMER_REPLY:*",
-            "CUSTOMER_CONVERTED:*",
-            "CUSTOMER_OBJECTION:*",
-        )
+        await pubsub.psubscribe(*FUNNEL_CHANNEL_PATTERNS)
 
         async for message in pubsub.listen():
-            if message["type"] == "pmessage":
-                channel = message["channel"].decode("utf-8")
-                data = json.loads(message["data"].decode("utf-8"))
+            if message["type"] != "pmessage":
+                continue
+            try:
+                channel = _channel_name(message["channel"])
+                if channel is None:
+                    logger.info("[Analytics] Skipping malformed funnel channel.")
+                    continue
+                data = _parse_event_payload(message["data"])
+                if data is None:
+                    logger.info("[Analytics] Skipping malformed funnel payload.")
+                    continue
 
                 # Extract node_id and base channel
                 parts = channel.split(":")
                 base_channel = parts[0]
                 node_id = parts[1] if len(parts) > 1 else "kiosk_default"
 
-                session_id = data.get("id", 0)
+                session_id = _coerce_session_id(data.get("id", 0))
 
                 if base_channel == "CUSTOMER_DETECTED":
-                    # The detected payload has 'id' nested under 'metadata'
-                    session_id = data.get("metadata", {}).get("id", 0)
-                    strategy = data.get("metadata", {}).get("strategy", "DEFAULT")
+                    # Detection payloads carry 'id' nested under 'metadata'
+                    # (test/hub shape) or at top level (vision packet shape).
+                    session_id = _detection_session_id(data)
+                    strategy = _detection_strategy(data)
                     await asyncio.to_thread(
                         update_funnel, session_id, node_id, "APPROACHED", "", strategy
                     )
@@ -119,7 +240,7 @@ async def process_analytics():
                     )
 
                 elif base_channel == "CUSTOMER_REPLY":
-                    text = data.get("text", "")
+                    text = _funnel_text(data.get("text", ""))
                     await asyncio.to_thread(
                         update_funnel, session_id, node_id, "ENGAGED", text
                     )
@@ -128,7 +249,7 @@ async def process_analytics():
                     )
 
                 elif base_channel == "CUSTOMER_OBJECTION":
-                    text = data.get("text", "")
+                    text = _funnel_text(data.get("text", ""))
                     await asyncio.to_thread(
                         update_funnel, session_id, node_id, "OBJECTION_RAISED", text
                     )
@@ -144,6 +265,10 @@ async def process_analytics():
                         f"[Analytics] Session {session_id} on {node_id} advanced funnel: CONVERTED"
                     )
                     await r.incr("metric:total_conversions")
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.info(f"[Analytics] Skipping unprocessable funnel event ({exc}).")
     except asyncio.CancelledError:
         logger.info("[Analytics] Cancelled analytics processor.")
     finally:

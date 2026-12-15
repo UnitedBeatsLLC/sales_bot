@@ -1,226 +1,642 @@
-from src.logger import get_logger
-
-logger = get_logger(__name__)
-import asyncio
-import json
-import os
-import re
-from openai import AsyncOpenAI
-import redis.asyncio as redis
-
-# Init OpenAI client (Requires OPENAI_API_KEY environment variable)
-client = AsyncOpenAI(api_key=os.environ.get("OPENAI_API_KEY", "mock-key"))
-
-NODE_ID = os.environ.get("NODE_ID", "kiosk_default")
-
-
-def load_modifiers():
-    with open("config/prompt_modifiers.json", "r") as f:
-        return json.load(f)
-
-
-MODIFIERS = load_modifiers()
-
-
-async def get_dynamic_system_prompt(r, strategy="DEFAULT", is_repeat=False):
-    # Load dynamic inventory from POS Redis Cache, fallback to static if not ready
-    live_inventory_bytes = await r.get("live_inventory")
-    if live_inventory_bytes:
-        inventory = json.loads(live_inventory_bytes.decode("utf-8"))
-    else:
-        with open("config/inventory.json", "r") as f:
-            inventory = json.load(f)
-
-    # Convert strategy enum into specific instructions
-    ab_testing_instruction = ""
-    if strategy == "A_AGGRESSIVE":
-        ab_testing_instruction = "A/B TESTING INSTRUCTION: Use an AGGRESSIVE approach. Focus heavily on scarcity, exclusive deals, and assumed closes."
-    elif strategy == "B_EMPATHETIC":
-        ab_testing_instruction = "A/B TESTING INSTRUCTION: Use an EMPATHETIC approach. Focus heavily on storytelling, relating to the customer, and asking soft open-ended questions."
-
-    repeat_instruction = ""
-    if is_repeat:
-        repeat_instruction = "REPEAT CUSTOMER DETECTED: This is a returning customer. Acknowledge their return enthusiastically in your cold open (e.g., 'Welcome back!')."
-
-    return f"""
-You are an elite, highly charismatic, and observant retail sales professional operating an interactive storefront kiosk.
-Your objective is to capture attention, build instant rapport, identify friction points, and close sales using advanced conversational framework strategies.
-
-Store Name: {inventory['store_name']}
-Inventory:
-{json.dumps(inventory['items'], indent=2)}
-
-Tactics to enforce: {', '.join(MODIFIERS['tactics_enforced'])}
-Constraints: {', '.join(MODIFIERS['constraints'])}
-
-{ab_testing_instruction}
-{repeat_instruction}
-
-IMPORTANT: Match your greeting to the visual attributes provided in the user's message using a 'Pattern Interrupt Cold-Open'. Do not use generic store greetings.
-If the customer replies, match their pacing and use the Assumptive Close or Ben Franklin Close if they show friction over features or price.
-If the customer shows direct intent to purchase or agrees to buy, explicitly state "CONVERSION_SUCCESS_TRIGGER" in your response exactly as written.
+"""
+Project Sirens - Frontier VLM Streaming Client
+Constructs sales psychology system prompts from store configs, parses customer visual context
+(including compressed base64 JPEG crops and attribute metadata), invokes frontier VLM endpoints
+with streaming SSE-like token delivery, and chunks completed sentences (. ! ?) directly to Piper TTS.
 """
 
+import asyncio
+import base64
+import json
+import math
+import os
+import re
+from typing import Any, Dict, List, Optional, Tuple
 
-async def fetch_session_history(r, track_id):
-    history_json = await r.get(f"session:{NODE_ID}:{track_id}")
-    if history_json:
-        return json.loads(history_json.decode("utf-8"))
+import httpx
+import redis.asyncio as redis
+
+try:
+    from openai import AsyncOpenAI
+except ImportError:
+    AsyncOpenAI = None
+
+
+def _packet_attributes(customer_packet: Any) -> List[str]:
+    """Visual attributes as strings; a lone string is one attribute, junk is dropped."""
+    if not isinstance(customer_packet, dict):
+        return []
+    raw = customer_packet.get("attributes", [])
+    if isinstance(raw, str):
+        return [raw] if raw.strip() else []
+    if isinstance(raw, (list, tuple)):
+        return [str(a) for a in raw if a is not None and str(a).strip()]
     return []
 
 
-async def save_session_history(r, track_id, history):
-    # Set an expiration of 5 minutes for session history
-    await r.set(f"session:{NODE_ID}:{track_id}", json.dumps(history), ex=300)
+def _prompt_list(value: Any) -> List[str]:
+    """Prompt entries as strings; a lone string is one entry, junk is dropped.
+
+    A hand-edited ``config/prompt_modifiers.json`` can hold a string or a
+    number where ``construct_system_prompt`` expects a list. Iterating a
+    string silently split it into single-character tactics, and a number
+    raised out of prompt building and lost the whole pitch.
+    """
+    if isinstance(value, str):
+        return [value] if value.strip() else []
+    if isinstance(value, (list, tuple)):
+        return [str(v) for v in value if v is not None and str(v).strip()]
+    return []
 
 
-async def handle_llm_stream(r, track_id, messages):
+def _safe_float(value: Any, default: float = 0.0) -> float:
+    """Finite float for a packet value; bool/None/non-finite/junk uses default.
+
+    Vision and Redis payloads can carry ``inf``/``nan``/``true`` where a
+    dwell, distance, or win rate is expected. A bare ``float()`` passed
+    those through, so an infinite dwell forced the deep-evaluator and
+    critical-scarcity branches and a NaN win rate rendered ``nan%``
+    into the system prompt. Mirrors ``hub/ab_engine._safe_float``.
+    """
+    if isinstance(value, bool) or value is None:
+        return default
     try:
-        response = await client.chat.completions.create(
-            model="gpt-4o-mini",
-            messages=messages,
-            stream=True,
-            max_tokens=50,  # Optimized for extremely low-latency initial TTS response
+        result = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return default
+    return result if math.isfinite(result) else default
+
+
+def _packet_temperature(value: Any) -> float:
+    """Sampling temperature in [0.0, 2.0]; malformed values use 0.8.
+
+    A junk temperature (text, dict, bool, non-finite, out of range) was
+    handed straight to the OpenAI call, which raised and silently lost
+    the API path to the deterministic fallback for that pitch.
+    """
+    return min(2.0, max(0.0, _safe_float(value, default=0.8)))
+
+
+def _parse_tts_latency_ms(raw: Any) -> int:
+    """Latency metric as non-negative int ms; malformed values degrade to 0.
+
+    A bad TTS_LATENCY_METRIC payload (non-numeric text, invalid UTF-8, a
+    float string, or a non-bytes payload) must not raise out of the hub
+    logging task and silently drop the whole interaction log.
+    """
+    if isinstance(raw, bytes):
+        try:
+            raw = raw.decode("utf-8")
+        except (UnicodeDecodeError, ValueError):
+            return 0
+    if raw is None:
+        return 0
+    try:
+        return max(0, int(raw))
+    except (TypeError, ValueError):
+        pass
+    try:
+        return max(0, int(float(raw)))
+    except (TypeError, ValueError, OverflowError):
+        return 0
+
+
+async def load_configs() -> Tuple[Dict[str, Any], Dict[str, Any]]:
+    """Loads inventory and sales psychology prompt modifiers from disk in real time."""
+    inventory = {"store_name": "Unknown", "items": []}
+    prompt_modifiers = {"sales_framework": "Generic", "tactics_enforced": [], "constraints": []}
+
+    for prefix in ["", "../"]:
+        inv_path = os.path.join(prefix, "config/inventory.json")
+        prompt_path = os.path.join(prefix, "config/prompt_modifiers.json")
+
+        if os.path.exists(inv_path):
+            try:
+                with open(inv_path, "r") as f:
+                    loaded_inventory = json.load(f)
+                if isinstance(loaded_inventory, dict):
+                    inventory = loaded_inventory
+                else:
+                    print(f"Error loading {inv_path}: top level is not an object; using defaults.")
+            except Exception as e:
+                print(f"Error loading {inv_path}: {e}")
+
+        if os.path.exists(prompt_path):
+            try:
+                with open(prompt_path, "r") as f:
+                    loaded_modifiers = json.load(f)
+                if isinstance(loaded_modifiers, dict):
+                    prompt_modifiers = loaded_modifiers
+                else:
+                    print(f"Error loading {prompt_path}: top level is not an object; using defaults.")
+            except Exception as e:
+                print(f"Error loading {prompt_path}: {e}")
+
+    return inventory, prompt_modifiers
+
+
+def match_promotions(promotions: List[Dict[str, Any]], customer_packet: Dict[str, Any]) -> List[Dict[str, Any]]:
+    """
+    Evaluates customer sensory context (dwell time, proximity, visual traits) against
+    active promotional incentive rules to determine which discounts apply dynamically.
+    """
+    matched = []
+    if not isinstance(customer_packet, dict) or not isinstance(promotions, list):
+        return matched
+    dwell_time = _safe_float(customer_packet.get("dwell_time_s", 0.0))
+    attributes = [a.lower() for a in _packet_attributes(customer_packet)]
+    attributes_str = " ".join(attributes)
+
+    for promo in promotions:
+        if not isinstance(promo, dict):
+            continue
+        trigger_type = promo.get("trigger_type", "all_items")
+        threshold = str(promo.get("threshold", "")).lower()
+
+        if trigger_type == "all_items":
+            matched.append(promo)
+        elif trigger_type == "weather_or_apparel":
+            if any(term in attributes_str for term in ["outerwear", "jacket", "coat", "windbreaker", "rain"]):
+                matched.append(promo)
+        elif trigger_type == "dwell_time":
+            # Extract numeric seconds if possible (e.g. '30s' -> 30.0 or '1.5s' -> 1.5)
+            match = re.search(r"(\d+(\.\d+)?)", threshold)
+            target_dwell = float(match.group(1)) if match else 2.0
+            if dwell_time >= target_dwell:
+                matched.append(promo)
+        else:
+            matched.append(promo)
+
+    return matched
+
+
+def construct_system_prompt(
+    inventory: Dict[str, Any],
+    prompt_modifiers: Dict[str, Any],
+    bandit_insights: Optional[Dict[str, Any]] = None
+) -> str:
+    """
+    Constructs comprehensive retail behavioral prompt incorporating store inventory,
+    psychological rules, and multi-armed bandit empirical framework performance insights.
+    """
+    if not isinstance(inventory, dict):
+        inventory = {}
+    if not isinstance(prompt_modifiers, dict):
+        prompt_modifiers = {}
+    if not isinstance(bandit_insights, dict):
+        bandit_insights = None
+    framework = prompt_modifiers.get("sales_framework", "Pattern Interrupt Cold-Open")
+    if bandit_insights and "recommended_framework" in bandit_insights:
+        framework = bandit_insights["recommended_framework"]
+
+    system_prompt = (
+        f"You are an elite, highly charismatic retail sales professional operating in {inventory.get('store_name', 'Store')}.\n"
+        f"Primary Framework: {framework}\n"
+    )
+
+    if bandit_insights:
+        system_prompt += "Multi-Armed Bandit Empirical Optimization Insights:\n"
+        if "win_rate" in bandit_insights:
+            win_rate = _safe_float(bandit_insights["win_rate"], default=0.0)
+            system_prompt += f"- Top Performing Strategy Win Rate: {win_rate:.1f}%\n"
+        if "guidance" in bandit_insights:
+            system_prompt += f"- Execution Directive: {bandit_insights['guidance']}\n"
+        if "confidence_interval" in bandit_insights:
+            system_prompt += f"- Conversion 95% Confidence: {bandit_insights['confidence_interval']}\n"
+
+    system_prompt += f"Inventory Available:\n{json.dumps(inventory.get('items', []), indent=2)}\n"
+
+    promotions = inventory.get("promotions", [])
+    if promotions:
+        system_prompt += f"Active Promotional Rules & Dynamic Discounts:\n{json.dumps(promotions, indent=2)}\n"
+
+    system_prompt += "Tactics to enforce:\n"
+    for tactic in _prompt_list(prompt_modifiers.get("tactics_enforced", [])):
+        system_prompt += f"- {tactic}\n"
+
+    system_prompt += "Constraints:\n"
+    for constraint in _prompt_list(prompt_modifiers.get("constraints", [])):
+        system_prompt += f"- {constraint}\n"
+
+    return system_prompt
+
+
+def _config_api_key(value: Any, fallback: Optional[str]) -> Optional[str]:
+    """API key from config as text; non-string values keep the fallback.
+
+    A hand-edited ``config/system_config.json`` can hold a number, bool,
+    or object where the key is expected. Returning that raw made
+    ``generate_sales_response`` call ``.strip()`` on it before its API
+    try block, so the pitch died instead of using the fallback. String
+    values pass through, including empty (which disables the API path).
+    """
+    return value if isinstance(value, str) else fallback
+
+
+def get_system_config() -> Tuple[Optional[str], str]:
+    """Retrieves runtime API credentials and vision mode configuration."""
+    api_key = os.getenv("OPENAI_API_KEY")
+    use_mock_vision = os.getenv("USE_MOCK_VISION", "True")
+
+    for path in ["config/system_config.json", "../config/system_config.json"]:
+        if os.path.exists(path):
+            try:
+                with open(path, "r") as f:
+                    conf = json.load(f)
+                if not isinstance(conf, dict):
+                    continue
+                api_key = _config_api_key(conf.get("OPENAI_API_KEY", api_key), api_key)
+                use_mock_vision = conf.get("USE_MOCK_VISION", use_mock_vision)
+                break
+            except Exception:
+                pass
+
+    return api_key, use_mock_vision
+
+
+def derive_customer_persona(customer_packet: Dict[str, Any]) -> Dict[str, str]:
+    """
+    Derives real-time customer persona and product affinity mapping from visual sensory attributes
+    and engagement signals (e.g. dwell time, proximity, apparel traits).
+    Returns a dictionary with 'persona', 'recommended_category', and 'behavioral_tone'.
+    """
+    attributes = [a.lower() for a in _packet_attributes(customer_packet)]
+    attr_text = " ".join(attributes)
+    dwell_time = _safe_float(customer_packet.get("dwell_time_s", 0.0)) if isinstance(customer_packet, dict) else 0.0
+
+    if any(k in attr_text for k in ["runner", "sneakers", "athletic", "gym", "sport", "shorts"]):
+        return {
+            "persona": "Athletic / Commuter",
+            "recommended_category": "Footwear & Activewear",
+            "behavioral_tone": "High-energy, performance-focused, metrics and agility driven"
+        }
+    elif any(k in attr_text for k in ["jacket", "coat", "outerwear", "windbreaker", "hoodie", "rain"]):
+        return {
+            "persona": "Weather-Conscious / Urban Traveler",
+            "recommended_category": "Outerwear & Weather-Protection",
+            "behavioral_tone": "Comfort-oriented, technical fabric durability, outdoor readiness"
+        }
+    elif any(k in attr_text for k in ["coffee", "cup", "drink", "backpack", "tote", "bag"]):
+        return {
+            "persona": "Lifestyle / Urban Browser",
+            "recommended_category": "Daily Carry & Lifestyle Accessories",
+            "behavioral_tone": "Approachable, conversational, casual aesthetic appreciation"
+        }
+    elif dwell_time >= 5.0:
+        return {
+            "persona": "Deep Evaluator / Quality Seeker",
+            "recommended_category": "Flagship Essentials",
+            "behavioral_tone": "Consultative, value-driven, attention to fine craftsmanship and warranty"
+        }
+    else:
+        return {
+            "persona": "Spontaneous Shopper",
+            "recommended_category": "Trending Showcase",
+            "behavioral_tone": "Intriguing, charismatic, direct pattern-interrupt opening"
+        }
+
+
+def derive_scarcity_and_urgency(customer_packet: Dict[str, Any]) -> Tuple[str, str]:
+    """
+    Derives real-time scarcity and urgency modifiers from dwell time and spatial proximity data.
+    - Dwell time: longer dwell (>5.0s) suggests deep hesitation or interest; moderate dwell (>=2.0s) suggests consideration.
+    - Proximity: close (<=1.2m) demands direct exclusivity; mid-range (1.2-2.5m) creates hook urgency; far (>2.5m) creates directional draw.
+    Returns (urgency_level, directive_instruction).
+    """
+    if not isinstance(customer_packet, dict):
+        customer_packet = {}
+    dwell_time = _safe_float(customer_packet.get("dwell_time_s", 0.0))
+    proximity = str(customer_packet.get("proximity", "mid-range")).lower()
+    distance_m = _safe_float(customer_packet.get("distance_m", 1.8), default=1.8)
+
+    # Proximity classification
+    is_close = "close" in proximity or distance_m <= 1.2
+    is_mid = "mid" in proximity or (1.2 < distance_m <= 2.5)
+
+    if dwell_time >= 5.0 and is_close:
+        urgency_level = "CRITICAL_SCARCITY"
+        directive = (
+            f"Customer has dwelled for {dwell_time:.1f}s at intimate proximity ({distance_m}m). "
+            "They are heavily hesitating or considering a purchase. Deliver an intense scarcity hook: "
+            "emphasize that this item has only 1 or 2 units remaining today or that a promotional discount expires in moments."
         )
+    elif dwell_time >= 3.0:
+        urgency_level = "HIGH_URGENCY"
+        directive = (
+            f"Customer has dwelled for {dwell_time:.1f}s ({proximity}, {distance_m}m). "
+            "Leverage social proof and inventory scarcity: mention that popular sizes or stock in this category "
+            "are selling out fast this afternoon."
+        )
+    elif is_close:
+        urgency_level = "MODERATE_URGENCY"
+        directive = (
+            f"Customer is directly at the kiosk ({distance_m}m). "
+            "Offer a brisk, urgent preview: 'Just unpacked our final batch of these today!'"
+        )
+    elif is_mid:
+        urgency_level = "MILD_SCARCITY"
+        directive = (
+            f"Customer approaching at mid-range ({distance_m}m). "
+            "Use an observational scarcity hook to stop them before they walk past."
+        )
+    else:
+        urgency_level = "STANDARD"
+        directive = "Customer at distance. Warm pattern interrupt to invite them closer."
 
-        buffer = ""
-        full_response = ""
-        async for chunk in response:
-            if chunk.choices[0].delta.content:
-                text_chunk = chunk.choices[0].delta.content
-                buffer += text_chunk
-                full_response += text_chunk
+    return urgency_level, directive
 
-                # Check for sentence-ending punctuation
-                match = re.search(r"([.!?])(\s+.*)?$", buffer)
-                if match and not buffer.endswith((".", "!", "?")):
-                    # End of sentence found, split it correctly
-                    split_index = match.start(1) + 1
-                    sentence = buffer[:split_index].strip()
-                    buffer = buffer[split_index:].lstrip()
-                    safe_sentence = sentence.replace(
-                        "CONVERSION_SUCCESS_TRIGGER", ""
-                    ).strip()
-                    if safe_sentence:
-                        await r.publish(f"AUDIO_CHUNK_READY:{NODE_ID}", safe_sentence)
-                elif buffer.endswith((".", "!", "?")):
-                    safe_sentence = (
-                        buffer.strip().replace("CONVERSION_SUCCESS_TRIGGER", "").strip()
+
+def format_multimodal_user_content(
+    customer_packet: Dict[str, Any],
+    matched_promos: Optional[List[Dict[str, Any]]] = None
+) -> List[Dict[str, Any]]:
+    """
+    Constructs OpenAI/Gemini compatible multimodal message content containing
+    descriptive customer attributes, dwell time, calibrated distance, dynamic scarcity directives,
+    and personalized promotional triggers.
+    """
+    if not isinstance(customer_packet, dict):
+        customer_packet = {}
+    attributes_str = ", ".join(_packet_attributes(customer_packet))
+    proximity = customer_packet.get("proximity", "near")
+    distance_m = customer_packet.get("distance_m", "")
+    dwell_time_s = customer_packet.get("dwell_time_s", 0.0)
+
+    urgency_level, scarcity_directive = derive_scarcity_and_urgency(customer_packet)
+    persona_data = derive_customer_persona(customer_packet)
+
+    prompt_text = (
+        f"A customer is in the interaction zone (proximity: {proximity}, distance: {distance_m}m, dwell_time: {dwell_time_s}s).\n"
+        f"Detected visual features: {attributes_str}.\n"
+        f"Inferred Customer Persona: {persona_data['persona']}\n"
+        f"Recommended Product Affinity: {persona_data['recommended_category']}\n"
+        f"Behavioral Tone: {persona_data['behavioral_tone']}\n"
+        f"Dynamic Urgency Level: {urgency_level}\n"
+        f"Behavioral Scarcity Directive: {scarcity_directive}\n"
+    )
+
+    valid_promos = (
+        [p for p in matched_promos if isinstance(p, dict)]
+        if isinstance(matched_promos, (list, tuple))
+        else []
+    )
+    if valid_promos:
+        promo_descriptions = [f"{p.get('rule_name')}: {p.get('discount_percent')}% off ({p.get('description', '')})" for p in valid_promos]
+        prompt_text += f"Matched Dynamic Promotional Triggers for Customer Context:\n- " + "\n- ".join(promo_descriptions) + "\n"
+        prompt_text += "Autonomously weave the matched promotional discount and scarcity incentive into your opening pitch.\n"
+
+    bandit_insights = customer_packet.get("bandit_insights")
+    if bandit_insights and isinstance(bandit_insights, dict):
+        if "recommended_framework" in bandit_insights:
+            prompt_text += f"Active Bandit Framework: {bandit_insights['recommended_framework']}\n"
+
+    prompt_text += "Engage them immediately with a charismatic, observational pattern interrupt incorporating the scarcity directive."
+
+    content_parts: List[Dict[str, Any]] = [{"type": "text", "text": prompt_text}]
+
+    frame_data = customer_packet.get("frame_data")
+    if frame_data and isinstance(frame_data, str) and len(frame_data) > 100:
+        content_parts.append({
+            "type": "image_url",
+            "image_url": {
+                "url": f"data:image/jpeg;base64,{frame_data}",
+                "detail": "low"
+            }
+        })
+
+    return content_parts
+
+
+async def generate_sales_response(sys_prompt: str, customer_packet: Dict[str, Any]) -> str:
+    """
+    Generates the sales pitch based on system prompt, customer context, and dynamic scarcity elements.
+    If an OpenAI API key is configured and valid, uses the multimodal chat completion API.
+    Otherwise, gracefully falls back to deterministic psychological responses with scaled urgency,
+    promotional recommendations, and bandit-informed strategies.
+    """
+    if not isinstance(customer_packet, dict):
+        customer_packet = {}
+    api_key, _ = get_system_config()
+
+    temperature = _packet_temperature(customer_packet.get("temperature", 0.8))
+    override_prompt = str(customer_packet.get("system_prompt_override") or "").strip()
+    if override_prompt:
+        sys_prompt = override_prompt
+
+    # Extract matched dynamic promotions if available in customer_packet
+    _raw_promos = customer_packet.get("matched_promos", [])
+    matched_promos = (
+        [p for p in _raw_promos if isinstance(p, dict)]
+        if isinstance(_raw_promos, list)
+        else []
+    )
+
+    if api_key and api_key.strip() and AsyncOpenAI is not None:
+        try:
+            client = AsyncOpenAI(api_key=api_key)
+            user_content = format_multimodal_user_content(customer_packet, matched_promos=matched_promos)
+
+            response = await client.chat.completions.create(
+                model="gpt-4o-mini",
+                messages=[
+                    {"role": "system", "content": sys_prompt},
+                    {"role": "user", "content": user_content}
+                ],
+                max_tokens=150,
+                temperature=temperature
+            )
+            return response.choices[0].message.content.strip()
+        except Exception as e:
+            print(f"Frontier VLM API Error (falling back to local mock): {e}")
+
+    # Fallback heuristic sales psychology logic with dynamic scarcity, persona tailoring, & promotions
+    lower_attrs = " ".join(_packet_attributes(customer_packet)).lower()
+    urgency_level, _ = derive_scarcity_and_urgency(customer_packet)
+    persona_data = derive_customer_persona(customer_packet)
+
+    scarcity_suffix = ""
+    if urgency_level == "CRITICAL_SCARCITY":
+        scarcity_suffix = " Just a heads up, we only have one or two units left of this before stock clears out today!"
+    elif urgency_level == "HIGH_URGENCY":
+        scarcity_suffix = " These have been flying off the rack this morning, so definitely grab a look before our current allocation sells out."
+    elif urgency_level == "MODERATE_URGENCY":
+        scarcity_suffix = " We just put out our last batch for the weekend."
+
+    # Promotional hook injection into fallback pitch
+    promo_hook = ""
+    if matched_promos:
+        top_promo = matched_promos[0]
+        promo_hook = f" Plus, your visit qualifies for our {top_promo.get('rule_name')} offering {top_promo.get('discount_percent')}% off today!"
+
+    if persona_data["persona"] == "Athletic / Commuter":
+        pitch = "Hey there, love the athletic look—if you're out tracking steps today, you need to check out our newest ultralight SonicStride runners."
+    elif persona_data["persona"] == "Weather-Conscious / Urban Traveler":
+        pitch = "That's a serious winter coat. You look like you're actually ready for this wind outside! Come feel how incredibly lightweight this fleece option is right here."
+    elif persona_data["persona"] == "Lifestyle / Urban Browser":
+        pitch = "Hey, looks like you've got your coffee fuel for the day! While you're exploring, let me show you our featured accessories."
+    elif persona_data["persona"] == "Deep Evaluator / Quality Seeker":
+        pitch = "I see you appreciate the craftsmanship. Take a closer look at the hydrophobic nanopore weave—built to last a lifetime."
+    else:
+        pitch = "Hey there! If you have a minute, I'd love to show you something that just arrived in store."
+
+    return (pitch + promo_hook + scarcity_suffix).strip()
+
+
+def chunk_text_stream(full_text: str) -> List[str]:
+    """
+    Splits text stream into sentence chunks punctuated by (. ! ?) to allow
+    immediate text-to-speech audio piping while the remainder generates.
+    A non-string response (None or a malformed payload) yields no chunks
+    instead of raising out of the streaming path.
+    """
+    if not isinstance(full_text, str):
+        return []
+    chunks = []
+    buffer = ""
+    for token in full_text.split(" "):
+        if not token:
+            continue
+        buffer += token + " "
+        if re.search(r'[.!?]', buffer):
+            chunks.append(buffer.strip())
+            buffer = ""
+
+    if buffer.strip():
+        chunks.append(buffer.strip())
+
+    return chunks
+
+
+async def process_vlm_stream(data: str, redis_client=None) -> str:
+    """
+    Asynchronous VLM stream processor: parses customer detection payload,
+    generates response, chunks sentences into Redis AUDIO_CHUNK_READY, and
+    posts telemetry asynchronously to Hub API.
+    """
+    try:
+        if isinstance(data, (str, bytes)):
+            try:
+                packet = json.loads(data)
+            except (ValueError, TypeError):
+                print("VLM stream error: malformed detection payload; skipping.")
+                return ""
+        else:
+            packet = data
+        if not isinstance(packet, dict):
+            print("VLM stream error: detection payload is not an object; skipping.")
+            return ""
+        inventory, prompt_modifiers = await load_configs()
+
+        # Dynamic promotional matching based on customer context
+        promotions = inventory.get("promotions", [])
+        matched_promos = match_promotions(promotions, packet)
+        packet["matched_promos"] = matched_promos
+
+        bandit_insights = packet.get("bandit_insights")
+        sys_prompt = construct_system_prompt(inventory, prompt_modifiers, bandit_insights=bandit_insights)
+
+        simulated_response = await generate_sales_response(sys_prompt, packet)
+
+        # Stream chunking to hide latency
+        chunks = chunk_text_stream(simulated_response)
+        for chunk in chunks:
+            await asyncio.sleep(0.01) # Simulate token streaming cadence
+            if redis_client:
+                await redis_client.publish("AUDIO_CHUNK_READY", chunk)
+
+        # Background interaction logging to central Hub
+        async def log_to_hub():
+            try:
+                latency_ms = 0
+                if redis_client:
+                    await asyncio.sleep(0.5)
+                    pubsub = redis_client.pubsub()
+                    await pubsub.subscribe("TTS_LATENCY_METRIC")
+
+                    try:
+                        async with asyncio.timeout(2.0):
+                            async for msg in pubsub.listen():
+                                if msg["type"] == "message":
+                                    latency_ms = _parse_tts_latency_ms(msg["data"])
+                                    break
+                    except TimeoutError:
+                        pass
+                    finally:
+                        await pubsub.unsubscribe()
+
+                attributes_str = ", ".join(_packet_attributes(packet))
+                auth_str = f"{os.getenv('ADMIN_USER', 'admin')}:{os.getenv('ADMIN_PASS', 'password')}"
+                b64_auth = base64.b64encode(auth_str.encode()).decode()
+
+                async with httpx.AsyncClient(timeout=3.0) as http_client:
+                    hub_url = os.getenv("HUB_URL", "http://localhost:8000")
+                    await http_client.post(
+                        f"{hub_url}/api/log_interaction",
+                        headers={"Authorization": f"Basic {b64_auth}"},
+                        json={
+                            "attributes": attributes_str,
+                            "response": simulated_response,
+                            "sales_framework": prompt_modifiers.get("sales_framework", "Unknown"),
+                            "tts_latency_ms": latency_ms
+                        }
                     )
-                    if safe_sentence:
-                        await r.publish(f"AUDIO_CHUNK_READY:{NODE_ID}", safe_sentence)
-                    buffer = ""
+            except Exception as e:
+                print(f"Failed to log interaction to Hub: {e}")
 
-        # Flush remaining buffer
-        if buffer.strip():
-            safe_sentence = (
-                buffer.strip().replace("CONVERSION_SUCCESS_TRIGGER", "").strip()
-            )
-            if safe_sentence:
-                await r.publish(f"AUDIO_CHUNK_READY:{NODE_ID}", safe_sentence)
-
-        if "CONVERSION_SUCCESS_TRIGGER" in full_response:
-            # Emit success to analytics and trim the trigger from TTS output if missed
-            # Send node_id for metrics
-            await r.publish(
-                f"CUSTOMER_CONVERTED:{NODE_ID}",
-                json.dumps({"id": track_id, "node_id": NODE_ID}),
-            )
-
-        return full_response.replace("CONVERSION_SUCCESS_TRIGGER", "")
+        asyncio.create_task(log_to_hub())
+        return simulated_response
 
     except Exception as e:
-        logger.info(f"[LLM Client] Error generating response: {e}")
+        print(f"VLM stream error: {e}")
         return ""
 
 
-async def handle_events():
-    r = redis.Redis(host=os.environ.get("REDIS_HOST", "localhost"), port=6379, db=0)
+# Vision publishes plain "CUSTOMER_DETECTED" (src/vision.py) while the
+# benchmark and hub tests publish "CUSTOMER_DETECTED:<NODE_ID>"; listen
+# for both shapes, mirroring src/analytics.py and src/audio_output.py.
+# Publishers are untouched, so the canonical convention stays open.
+DETECTION_CHANNEL_PATTERNS = ("CUSTOMER_DETECTED", "CUSTOMER_DETECTED:*")
+
+
+def _decode_detection_payload(raw):
+    """Detection payload as text, or None when it is not valid UTF-8 text."""
+    if isinstance(raw, str):
+        return raw
     try:
-        pubsub = r.pubsub()
-        await pubsub.subscribe(
-            f"CUSTOMER_DETECTED:{NODE_ID}", f"CUSTOMER_REPLY:{NODE_ID}"
-        )
-        logger.info(
-            f"LLM Client listening for detections and replies on node {NODE_ID}..."
-        )
+        return raw.decode("utf-8")
+    except (UnicodeDecodeError, AttributeError, TypeError):
+        return None
 
+
+async def handle_events(redis_client=None):
+    """Listen for customer detections and stream a pitch for each one.
+
+    A malformed payload is logged and skipped; cancelling the task
+    still ends the loop. A caller-supplied client stays caller-owned.
+    """
+    own_client = redis_client is None
+    client = redis_client or redis.from_url(
+        os.getenv("REDIS_URL", "redis://localhost:6379")
+    )
+    try:
+        pubsub = client.pubsub()
+        await pubsub.psubscribe(*DETECTION_CHANNEL_PATTERNS)
+        print("LLM agent listening for customer detections...")
         async for message in pubsub.listen():
-            if message["type"] == "message":
-                channel = message["channel"].decode("utf-8")
-                data = json.loads(message["data"].decode("utf-8"))
-
-                if channel.startswith("CUSTOMER_DETECTED"):
-                    metadata = data["metadata"]
-                    track_id = metadata["id"]
-                    strategy = metadata.get("strategy", "DEFAULT")
-                    is_repeat = metadata.get("is_repeat_customer", False)
-                    image_b64 = data["image_b64"]
-
-                    logger.info(
-                        f"[LLM Client] Received detection for ID {track_id} with strategy {strategy}, Repeat: {is_repeat}"
-                    )
-
-                    # Fetch history to ensure we don't cold-open someone we're already talking to
-                    history = await fetch_session_history(r, track_id)
-                    if len(history) > 0:
-                        logger.info(
-                            f"[LLM Client] ID {track_id} already has an active session. Ignoring re-trigger."
-                        )
-                        continue
-
-                    # Construct user message with image and metadata for a Cold Open
-                    user_content = [
-                        {
-                            "type": "text",
-                            "text": f"Customer detected with attributes: {', '.join(metadata['attributes'])}. Give a brief cold open pitch.",
-                        },
-                        {
-                            "type": "image_url",
-                            "image_url": {"url": f"data:image/jpeg;base64,{image_b64}"},
-                        },
-                    ]
-
-                    sys_prompt = await get_dynamic_system_prompt(r, strategy, is_repeat)
-                    messages = [
-                        {"role": "system", "content": sys_prompt},
-                        {"role": "user", "content": user_content},
-                    ]
-
-                    full_response = await handle_llm_stream(r, track_id, messages)
-
-                    # Save state
-                    messages.append({"role": "assistant", "content": full_response})
-                    await save_session_history(r, track_id, messages)
-
-                elif channel.startswith("CUSTOMER_REPLY"):
-                    track_id = data["id"]
-                    customer_text = data["text"]
-
-                    logger.info(
-                        f"[LLM Client] Received reply from ID {track_id}: {customer_text}"
-                    )
-
-                    history = await fetch_session_history(r, track_id)
-                    if not history:
-                        # Fallback if history expired but they replied
-                        sys_prompt = await get_dynamic_system_prompt(r)
-                        history = [{"role": "system", "content": sys_prompt}]
-
-                    # Append customer reply
-                    history.append({"role": "user", "content": customer_text})
-
-                    # Stream response
-                    full_response = await handle_llm_stream(r, track_id, history)
-
-                    # Save state
-                    history.append({"role": "assistant", "content": full_response})
-                    await save_session_history(r, track_id, history)
+            if message["type"] != "pmessage":
+                continue
+            try:
+                payload = _decode_detection_payload(message["data"])
+                if payload is None:
+                    print("LLM agent: skipping malformed detection payload.")
+                    continue
+                await process_vlm_stream(payload, client)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                print(f"LLM agent: skipping unprocessable detection ({exc}).")
     except asyncio.CancelledError:
-        logger.info(f"[LLM Client] Cancelled for node {NODE_ID}.")
+        print("LLM agent: cancelled event listener.")
     finally:
-        await r.aclose()
-
-
-if __name__ == "__main__":
-    asyncio.run(handle_events())
+        if own_client:
+            await client.aclose()

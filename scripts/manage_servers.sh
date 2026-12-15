@@ -53,7 +53,7 @@ start_kiosk() {
     else
         echo "👁️ Starting Kiosk in background..."
         cd "$ROOT_DIR"
-        nohup python3 src/main.py > /tmp/sirens_kiosk.log 2>&1 &
+        nohup python3 -m src.main > /tmp/sirens_kiosk.log 2>&1 &
         echo $! > "$KIOSK_PID_FILE"
         echo "✅ Kiosk started (PID: $(cat "$KIOSK_PID_FILE"))."
     fi

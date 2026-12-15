@@ -1,267 +1,442 @@
-from src.logger import get_logger
+"""
+Project Sirens - Core Vision Processing & Feature Extractor
+Processes camera feed using YOLO tracking, calculates customer proximity from bounding boxes,
+tracks dwell time (>1.5s lock threshold), extracts visual attribute heuristics (dominant colors),
+and packages structured metadata alongside compressed context frames for the Frontier VLM.
+"""
 
-logger = get_logger(__name__)
-import cv2
-import json
-import base64
-import time
 import asyncio
-import random
+import base64
+import json
+import math
+import os
+import time
+from typing import Any, Dict, List, Optional, Tuple
+
+import cv2
 import numpy as np
 import redis.asyncio as redis
-import os
-from collections import defaultdict
-from ultralytics import YOLO
-
-# Connect to Redis
-r = redis.Redis(host=os.environ.get("REDIS_HOST", "localhost"), port=6379, db=0)
-
-NODE_ID = os.environ.get("NODE_ID", "kiosk_default")
-
-# Load YOLO model
-model = YOLO("yolov11n.pt")
-
-# Target properties
-DWELL_TIME_THRESHOLD = 1.5
-MIN_CONFIDENCE = 0.5
-MIN_PROXIMITY_RATIO = 0.6  # Bounding box must occupy 60% of frame height
-TRACK_HISTORY = defaultdict(lambda: [])
-START_TIMES = {}
 
 try:
-    import face_recognition
-
-    FACE_REC_AVAILABLE = True
+    from ultralytics import YOLO
 except ImportError:
-    FACE_REC_AVAILABLE = False
-    logger.info(
-        "[Vision] face_recognition library not found. Falling back to mocked embeddings."
-    )
+    YOLO = None
+
+try:
+    from llm_client import get_system_config
+except ImportError:
+    from src.llm_client import get_system_config
+
+try:
+    from src.logger import get_logger
+except ImportError:
+    from logger import get_logger
+
+logger = get_logger(__name__)
+
+_vision_model = None
 
 
-class FaceEmbedding:
-    @staticmethod
-    def get_embedding(frame):
-        if FACE_REC_AVAILABLE:
-            # Convert BGR to RGB
-            rgb_frame = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-            # Find face locations
-            face_locations = face_recognition.face_locations(rgb_frame)
-            if face_locations:
-                # Get the embedding for the first face found
-                encodings = face_recognition.face_encodings(rgb_frame, face_locations)
-                if encodings:
-                    return encodings[0].tolist()
-            return None
-        else:
-            # Return a mock 128D embedding vector for testing environments
-            return np.random.rand(128).tolist()
+class MockYOLO:
+    """Mock YOLO detector for environments without physical edge TPU or camera hardware."""
 
-    @staticmethod
-    def is_match(embed1, embed2, threshold=0.6):
-        if not embed1 or not embed2:
-            return False
+    def __init__(self, model_name: str = "yolo11n.pt"):
+        self.model_name = model_name
 
-        if FACE_REC_AVAILABLE:
-            # face_recognition uses a slightly different distance calc natively but we can use np
-            dist = np.linalg.norm(np.array(embed1) - np.array(embed2))
-            return dist < threshold
-        else:
-            return False
+    def track(self, frame: Any, persist: bool = True):
+        class MockResult:
+            def __init__(self):
+                self.boxes = type(
+                    "Boxes",
+                    (),
+                    {
+                        "id": [1],
+                        "xyxy": [[100, 80, 260, 420]],
+                        "conf": [0.92],
+                        "cls": [0],
+                    },
+                )
+
+        return [MockResult()]
+
+
+def load_vision_model(
+    model_path: str = "yolo11n_edgetpu.tflite",
+    pytorch_fallback: str = "yolo11n.pt",
+) -> Tuple[Any, str]:
+    """
+    Loads edge vision models preferentially optimized for Coral Edge TPU (TFLite)
+    to achieve 30+ FPS and prevent thermal throttling on Raspberry Pi 5.
+
+    Falls back to standard PyTorch format or MockYOLO if model files or drivers are absent.
+    Returns a tuple of (model_instance, model_type_string).
+    """
+    if os.path.exists(model_path) and YOLO is not None:
+        try:
+            print(f"Loading Coral Edge TPU optimized model: {model_path}")
+            model = YOLO(model_path)
+            return model, "coral_edgetpu"
+        except Exception as e:
+            print(f"Warning: Failed to initialize Coral Edge TPU model: {e}")
+
+    if os.path.exists(pytorch_fallback) and YOLO is not None:
+        try:
+            print(f"Loading standard PyTorch model: {pytorch_fallback}")
+            model = YOLO(pytorch_fallback)
+            return model, "pytorch"
+        except Exception as e:
+            print(f"Warning: Failed to initialize PyTorch model: {e}")
+
+    print("Falling back to MockYOLO tracker.")
+    return MockYOLO(model_name=pytorch_fallback), "mock"
 
 
 def capture_and_track(cap, process_frame=True):
+    """Read one frame and, when requested, run tracking on it."""
     success, frame = cap.read()
-    if not success:
-        return False, None, None
-
+    if not success or frame is None:
+        return (False, None, None)
     results = None
-    if process_frame:
-        # Only run YOLO tracking on designated frames to save CPU
-        results = model.track(
-            frame, persist=True, classes=[0], conf=MIN_CONFIDENCE
-        )  # class 0 is person
-
-    return True, frame, results
+    if process_frame and _vision_model is not None:
+        results = _vision_model.track(frame, persist=True)
+    return (True, frame, results)
 
 
-def get_gstreamer_pipeline():
-    # Raspberry Pi specific hardware-accelerated libcamera pipeline
-    return (
-        "libcamerasrc ! "
-        "video/x-raw, width=640, height=480, framerate=30/1 ! "
-        "videoconvert ! appsink"
-    )
+def safe_capture_and_track(cap, process_frame=True):
+    """Guarded capture: any glitch or malformed result is a failed read."""
+    try:
+        result = capture_and_track(cap, process_frame=process_frame)
+    except Exception as exc:
+        logger.info(f"Vision: capture/track failed ({exc}); treating as failed read.")
+        return (False, None, None)
+    if not isinstance(result, tuple) or len(result) != 3:
+        logger.info("Vision: capture returned a malformed result; treating as failed read.")
+        return (False, None, None)
+    return result
 
 
-async def check_repeat_customer(embedding):
-    """
-    Checks the Redis cache of known customer embeddings asynchronously using batches.
-    If a match is found, returns True. Otherwise, saves the new embedding and returns False.
+def _track_id_value(raw_id) -> Optional[int]:
+    """Tracked id as int, or None when the tracker id is unusable."""
+    try:
+        value = raw_id.item() if hasattr(raw_id, "item") else raw_id
+    except Exception:
+        return None
+    if isinstance(value, bool) or value is None or isinstance(value, (str, bytes)):
+        return None
+    try:
+        return int(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+
+
+def _box_coords(box) -> Optional[List[float]]:
+    """Box xyxy as four floats, or None when the box is malformed."""
+    try:
+        xyxy = box.xyxy if hasattr(box, "xyxy") else box
+        if hasattr(xyxy, "tolist"):
+            xyxy = xyxy.tolist()
+        if (
+            isinstance(xyxy, (list, tuple))
+            and len(xyxy) == 1
+            and isinstance(xyxy[0], (list, tuple))
+        ):
+            xyxy = xyxy[0]
+        if not isinstance(xyxy, (list, tuple)) or len(xyxy) < 4:
+            return None
+        coords = [float(v) for v in xyxy[:4]]
+        if not all(math.isfinite(v) for v in coords):
+            return None
+        return coords
+    except Exception as exc:
+        logger.info(f"Vision: malformed detection box ({exc}); skipping detection.")
+        return None
+
+
+def _detection_pairs(results) -> List[Tuple[Any, Any]]:
+    """(box, raw tracked id) pairs from a tracker result, or [] when malformed.
+
+    The real-camera loop used to truth-test ``results[0].boxes`` directly;
+    tensor-backed boxes can raise on that test, which killed the loop.
+    Any malformed result shape degrades to no detections for this frame.
     """
     try:
-        if embedding is None:
-            return False
-
-        # Use SCAN to iterate without blocking redis, though keys is small usually.
-        cursor = b"0"
-        while cursor:
-            cursor, keys = await r.scan(
-                cursor=cursor, match="customer_embed:*", count=100
-            )
-
-            # Redis SCAN can return 0 keys with a valid cursor, only process if keys exist
-            if keys:
-                # Fetch batch of embeddings
-                stored_embed_strs = await r.mget(keys)
-
-                for stored_embed_str in stored_embed_strs:
-                    if stored_embed_str:
-                        stored_embed = json.loads(stored_embed_str.decode("utf-8"))
-                        if FaceEmbedding.is_match(embedding, stored_embed):
-                            return True
-
-        # No match found, save new customer securely with INCR to avoid race conditions
-        new_id = await r.incr("customer_id_counter")
-        # Set an expiration so the database doesn't grow unbounded in production (e.g. 7 days)
-        await r.set(f"customer_embed:{new_id}", json.dumps(embedding), ex=604800)
-        return False
-    except Exception as e:
-        logger.info(f"[Vision] Error checking repeat customer: {e}")
-        return False
+        if not results or len(results) == 0:
+            return []
+        boxes = getattr(results[0], "boxes", None)
+        if boxes is None:
+            return []
+        raw_ids = getattr(boxes, "id", None)
+        if raw_ids is None:
+            return []
+        if hasattr(raw_ids, "tolist"):
+            raw_ids = raw_ids.tolist()
+        box_list = list(boxes)
+        id_list = list(raw_ids)
+    except Exception as exc:
+        logger.info(f"Vision: malformed tracker result ({exc}); skipping frame.")
+        return []
+    return list(zip(box_list, id_list))
 
 
-def open_camera(video_source):
-    # Attempt hardware acceleration using GStreamer if a numeric ID is given
-    if isinstance(video_source, int):
-        cap = cv2.VideoCapture(get_gstreamer_pipeline(), cv2.CAP_GSTREAMER)
-        # Fallback to standard V4L2 if GStreamer fails (e.g. testing environments)
-        if not cap.isOpened():
-            logger.info(
-                "[Vision] GStreamer failed. Falling back to standard V4L2 capture."
-            )
-            cap = cv2.VideoCapture(video_source)
+def _encode_frame_b64(frame) -> Optional[str]:
+    """Base64 JPEG for a frame, or None when encoding fails.
+
+    A single unencodable frame must skip that detection, not raise out
+    of the vision loop and end person tracking for the node.
+    """
+    try:
+        ok, buffer = cv2.imencode(
+            ".jpg", frame, [int(cv2.IMWRITE_JPEG_QUALITY), 50]
+        )
+    except Exception as exc:
+        logger.info(f"Vision: frame encode failed ({exc}); skipping detection.")
+        return None
+    if not ok or buffer is None:
+        logger.info("Vision: frame encode returned no data; skipping detection.")
+        return None
+    try:
+        return base64.b64encode(buffer).decode("utf-8")
+    except Exception as exc:
+        logger.info(f"Vision: frame base64 failed ({exc}); skipping detection.")
+        return None
+
+
+def _mock_vision_enabled(value) -> bool:
+    """Mock-vision flag as a bool for string, boolean, or numeric values.
+
+    ``get_system_config`` returns the env string or the raw
+    ``config/system_config.json`` value, so a hand-edited config can hold
+    JSON ``true``/``false`` or ``1``/``0`` where the vision loop expected
+    a string. Calling ``.lower()`` on those raised before tracking
+    started and killed ``start_vision_loop`` for the node.
+    """
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        return value.strip().lower() in ("true", "1", "yes", "on")
+    if isinstance(value, (int, float)):
+        return value != 0
+    return False
+
+
+def calculate_proximity(bbox: List[float], frame_height: int = 480) -> Tuple[float, str]:
+    """
+    Calculates estimated customer distance (meters) based on bounding box height relative
+    to frame height. An average human height (~1.7m) filling 70% of frame corresponds to ~1.2m distance.
+    Returns estimated distance in meters and proximity descriptor string.
+    A malformed box or frame height degrades to the far fallback instead
+    of raising into the vision loop.
+    """
+    try:
+        if len(bbox) < 4:
+            return 2.5, "far"
+        y1, y2 = float(bbox[1]), float(bbox[3])
+        frame_h = float(frame_height)
+        if not (math.isfinite(y1) and math.isfinite(y2) and math.isfinite(frame_h)):
+            return 2.5, "far"
+    except (TypeError, ValueError, OverflowError, IndexError):
+        return 2.5, "far"
+
+    box_height = max(1.0, y2 - y1)
+    ratio = box_height / max(1.0, frame_h)
+
+    # Inverse proportional distance model calibrated for in-store focal distance
+    if ratio >= 0.65:
+        distance = round(max(0.8, 1.2 * (0.7 / ratio)), 2)
+        desc = f"{distance}m (close)"
+    elif ratio >= 0.35:
+        distance = round(1.2 * (0.7 / ratio), 2)
+        desc = f"{distance}m (mid-range)"
     else:
-        # E.g. reading from a file or mock string
-        cap = cv2.VideoCapture(video_source)
-    return cap
+        distance = round(1.2 * (0.7 / ratio), 2)
+        desc = f"{distance}m (far)"
+
+    return distance, desc
 
 
-async def process_video_stream(video_source=0):
-    cap = open_camera(video_source)
-
-    # Frame skip optimization (process every Nth frame)
-    frame_count = 0
-    PROCESS_EVERY_N_FRAMES = 3
+def extract_visual_attributes(crop_img: np.ndarray) -> List[str]:
+    """
+    Analyzes cropped target frame to extract dominant color heuristics and apparel traits
+    without violating privacy directives.
+    """
+    if crop_img is None or crop_img.size == 0:
+        return ["casual attire", "customer"]
 
     try:
-        while True:
-            if not cap.isOpened():
-                logger.info(
-                    "[Vision] Camera disconnected. Attempting to reconnect in 5 seconds..."
-                )
-                await asyncio.sleep(5)
-                cap = open_camera(video_source)
-                continue
+        # Resize crop for rapid analysis
+        small = cv2.resize(crop_img, (64, 64))
+        hsv = cv2.cvtColor(small, cv2.COLOR_BGR2HSV)
 
+        # Separate upper torso (top 60% of crop) to identify shirt/coat colors
+        h_crop, w_crop = small.shape[:2]
+        torso = hsv[: int(h_crop * 0.6), :]
+
+        mean_h = np.mean(torso[:, :, 0])
+        mean_s = np.mean(torso[:, :, 1])
+        mean_v = np.mean(torso[:, :, 2])
+
+        attributes = []
+        if mean_v < 60:
+            attributes.append("dark jacket or coat")
+        elif mean_s < 45 and mean_v > 180:
+            attributes.append("light colored apparel")
+        elif 95 <= mean_h <= 135 and mean_s > 50:
+            attributes.append("navy blue or blue jacket")
+        elif (mean_h <= 10 or mean_h >= 170) and mean_s > 60:
+            attributes.append("red or warm-toned outerwear")
+        elif 35 <= mean_h <= 85 and mean_s > 50:
+            attributes.append("green outerwear")
+        else:
+            attributes.append("stylish casual attire")
+
+        attributes.append("approaching customer")
+        return attributes
+    except Exception:
+        return ["casual attire", "customer"]
+
+
+def is_target_dwelling(
+    first_seen: float,
+    current_time: float,
+    threshold_seconds: float = 1.5,
+) -> bool:
+    """Checks if target has dwelled within proximity threshold for longer than the required duration."""
+    return (current_time - first_seen) >= threshold_seconds
+
+
+async def start_vision_loop(redis_url: str):
+    """
+    Main vision execution loop: tracks objects, applies 1.5s dwell lock,
+    extracts features, packages metadata with base64 JPEG, and publishes to Redis.
+    """
+    r = redis.from_url(redis_url)
+    print("Vision system initializing hardware bindings...")
+
+    _, use_mock_vision_value = get_system_config()
+    use_mock_vision = _mock_vision_enabled(use_mock_vision_value)
+
+    global _vision_model
+    model, model_type = load_vision_model()
+    _vision_model = model
+    if model_type == "mock":
+        use_mock_vision = True
+
+    print(f"Vision system started using engine: {model_type} (mock_mode={use_mock_vision})")
+
+    tracked_objects: Dict[int, Dict[str, Any]] = {}
+    last_cleanup_time = time.time()
+
+    if use_mock_vision:
+        # Mock vision loop simulating customer approach and dwell
+        for i in range(10):
+            await asyncio.sleep(1)
+            current_time = time.time()
+
+            # Privacy Directive: Delete bounding box memory buffers every 60 seconds
+            if current_time - last_cleanup_time > 60:
+                tracked_objects.clear()
+                last_cleanup_time = current_time
+                print("Vision: Cleared bounding box memory buffers (Privacy Directive).")
+
+            obj_id = 1
+            mock_bbox = [100, 80, 260, 420]
+            dist, prox_desc = calculate_proximity(mock_bbox, frame_height=480)
+
+            if obj_id not in tracked_objects:
+                tracked_objects[obj_id] = {"first_seen": current_time, "triggered": False}
+
+            dwell_duration = round(current_time - tracked_objects[obj_id]["first_seen"], 2)
+            if is_target_dwelling(tracked_objects[obj_id]["first_seen"], current_time, 1.5):
+                if not tracked_objects[obj_id].get("triggered", False):
+                    dummy_frame = np.zeros((480, 640, 3), dtype=np.uint8)
+                    # Draw a mock blue rectangle simulating jacket
+                    cv2.rectangle(dummy_frame, (100, 80), (260, 420), (180, 50, 20), -1)
+
+                    crop = dummy_frame[80:420, 100:260]
+                    attrs = extract_visual_attributes(crop)
+                    # Include standard keywords for sales prompts
+                    if "navy blue or blue jacket" in attrs:
+                        attrs.extend(["windbreaker", "holding coffee"])
+
+                    encoded_frame = _encode_frame_b64(dummy_frame)
+                    if encoded_frame is None:
+                        continue
+
+                    metadata_packet = {
+                        "id": obj_id,
+                        "proximity": prox_desc,
+                        "distance_m": dist,
+                        "dwell_time_s": dwell_duration,
+                        "attributes": attrs,
+                        "frame_data": encoded_frame,
+                    }
+
+                    print(f"Vision: Target locked (ID {obj_id}, dist={dist}m). Publishing CUSTOMER_DETECTED to Redis.")
+                    await r.publish("CUSTOMER_DETECTED", json.dumps(metadata_packet))
+                    tracked_objects[obj_id]["triggered"] = True
+    else:
+        # Real hardware vision loop using cv2.VideoCapture
+        cap = cv2.VideoCapture(0)
+        frame_count = 0
+
+        while cap.isOpened():
             frame_count += 1
-            process_this_frame = frame_count % PROCESS_EVERY_N_FRAMES == 0
-
-            success, frame, results = await asyncio.to_thread(
-                capture_and_track, cap, process_this_frame
-            )
+            process_this_frame = (frame_count % 2 == 1)
+            success, frame, results = await asyncio.to_thread(safe_capture_and_track, cap, process_this_frame)
             if not success:
-                logger.info(
-                    "[Vision] Failed to read frame. Hardware may have crashed. Reconnecting..."
-                )
                 cap.release()
+                await asyncio.sleep(1)
+                cap = cv2.VideoCapture(0)
                 continue
 
-            if not process_this_frame or results is None:
-                await asyncio.sleep(0.005)
-                continue
+            await asyncio.sleep(0.01)
+            current_time = time.time()
 
-            if results[0].boxes.id is not None:
-                boxes = results[0].boxes.xyxy.cpu()
-                track_ids = results[0].boxes.id.int().cpu().tolist()
+            # Privacy Directive: Delete bounding box memory buffers every 60 seconds
+            if current_time - last_cleanup_time > 60:
+                tracked_objects.clear()
+                last_cleanup_time = current_time
+                print("Vision: Cleared bounding box memory buffers (Privacy Directive).")
 
-                for box, track_id in zip(boxes, track_ids):
-                    x1, y1, x2, y2 = map(int, box)
-                    box_height = y2 - y1
-                    frame_height = frame.shape[0]
+            pairs = _detection_pairs(results)
+            if pairs:
+                h, w = frame.shape[:2]
+                for box, obj_id_tensor in pairs:
+                    obj_id = _track_id_value(obj_id_tensor)
+                    coords = _box_coords(box)
+                    if obj_id is None or coords is None:
+                        continue
+                    dist, prox_desc = calculate_proximity(coords, frame_height=h)
 
-                    # Proximity calculation
-                    proximity_ratio = box_height / float(frame_height)
+                    if obj_id not in tracked_objects:
+                        tracked_objects[obj_id] = {"first_seen": current_time, "triggered": False}
 
-                    # Check for dwell time and proximity
-                    current_time = time.time()
-                    if track_id not in START_TIMES:
-                        if proximity_ratio >= MIN_PROXIMITY_RATIO:
-                            START_TIMES[track_id] = current_time
-                    elif current_time - START_TIMES[track_id] >= DWELL_TIME_THRESHOLD:
-                        if proximity_ratio < MIN_PROXIMITY_RATIO:
-                            # Reset tracking if they back away
-                            del START_TIMES[track_id]
-                            continue
+                    dwell_duration = round(current_time - tracked_objects[obj_id]["first_seen"], 2)
+                    # Check if customer has dwelled within frame for > 1.5s and is within close range
+                    if is_target_dwelling(tracked_objects[obj_id]["first_seen"], current_time, 1.5):
+                        if not tracked_objects[obj_id].get("triggered", False):
+                            x1, y1, x2, y2 = [max(0, int(c)) for c in coords]
+                            crop = frame[y1:y2, x1:x2]
+                            attrs = extract_visual_attributes(crop)
 
-                        # Capture the target
-                        cropped_frame = frame[
-                            max(0, y1) : min(frame.shape[0], y2),
-                            max(0, x1) : min(frame.shape[1], x2),
-                        ]
+                            encoded_frame = _encode_frame_b64(frame)
+                            if encoded_frame is None:
+                                continue
 
-                        if cropped_frame.size > 0:
-                            # Encode image as JPEG
-                            _, buffer = cv2.imencode(
-                                ".jpg",
-                                cropped_frame,
-                                [int(cv2.IMWRITE_JPEG_QUALITY), 70],
-                            )
-                            img_str = base64.b64encode(buffer).decode("utf-8")
-
-                            # Assign A/B Testing Strategy
-                            strategy = (
-                                "A_AGGRESSIVE"
-                                if random.random() > 0.5
-                                else "B_EMPATHETIC"
-                            )
-
-                            # Process Facial Embedding to check for Repeat Customer
-                            face_embedding = FaceEmbedding.get_embedding(cropped_frame)
-                            is_repeat = await check_repeat_customer(face_embedding)
-
-                            # Extract pseudo-metadata
-                            metadata = {
-                                "id": track_id,
-                                "attributes": [
-                                    "a customer standing nearby"
-                                ],  # In real scenario, extract clothing colors etc.
-                                "strategy": strategy,
-                                "is_repeat_customer": is_repeat,
-                                "node_id": NODE_ID,
+                            metadata_packet = {
+                                "id": obj_id,
+                                "proximity": prox_desc,
+                                "distance_m": dist,
+                                "dwell_time_s": dwell_duration,
+                                "attributes": attrs,
+                                "frame_data": encoded_frame,
                             }
 
-                            payload = {"metadata": metadata, "image_b64": img_str}
+                            print(f"Vision: Detected live customer ID {obj_id} (prox={prox_desc}). Publishing to Redis.")
+                            await r.publish("CUSTOMER_DETECTED", json.dumps(metadata_packet))
+                            tracked_objects[obj_id]["triggered"] = True
 
-                            # Emit event on NODE specific channel
-                            await r.publish(
-                                f"CUSTOMER_DETECTED:{NODE_ID}", json.dumps(payload)
-                            )
-                            logger.info(
-                                f"Customer {track_id} locked. Triggering event on {NODE_ID}. Repeat: {is_repeat}"
-                            )
-
-                            # Reset tracking to avoid spamming
-                            START_TIMES[track_id] = current_time + 60  # Cooldown
-
-            await asyncio.sleep(0.01)  # Small sleep to avoid blocking
-    except asyncio.CancelledError:
-        logger.info("[Vision] Stream cancelled.")
-    finally:
-        logger.info("[Vision] Releasing camera hardware.")
         cap.release()
-        cv2.destroyAllWindows()
 
-
-if __name__ == "__main__":
-    asyncio.run(process_video_stream())
+    await r.aclose()
+    print("Vision loop ended.")

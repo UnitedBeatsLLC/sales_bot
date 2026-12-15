@@ -3,6 +3,7 @@ from src.logger import get_logger
 
 logger = get_logger(__name__)
 import json
+import math
 import sqlite3
 import uvicorn
 import os
@@ -25,6 +26,97 @@ class InventoryItem(BaseModel):
 class InventoryUpdate(BaseModel):
     store_name: str
     items: List[InventoryItem]
+
+
+def _dashboard_price(raw):
+    """Item price as a finite float; malformed or non-finite uses 0.0.
+
+    A live POS payload or hand-edited config can hold ``nan``/``inf``
+    (Python's ``json`` accepts bare ``NaN``/``Infinity``, and
+    ``float("inf")`` succeeds), which the old inline ``float()`` passed
+    through so the page rendered ``$nan``/``$inf`` as a price. Mirrors
+    the finite check in ``src/pos_client._item_price``; bools and junk
+    degrade to 0.0 instead of raising or rendering as $1.00.
+    """
+    if isinstance(raw, bool) or raw is None:
+        return 0.0
+    try:
+        result = float(raw)
+    except (TypeError, ValueError, OverflowError):
+        return 0.0
+    return result if math.isfinite(result) else 0.0
+
+
+def _normalize_inventory(payload):
+    """Return a renderable inventory dict, or None for a malformed payload.
+
+    A payload is renderable only as a dict whose ``items`` entries are
+    dicts; a non-list ``items`` degrades to an empty list.
+    """
+    if not isinstance(payload, dict):
+        return None
+    items = payload.get("items", [])
+    if not isinstance(items, list):
+        items = []
+    return {
+        "store_name": payload.get("store_name", ""),
+        "items": [item for item in items if isinstance(item, dict)],
+    }
+
+
+def _read_static_inventory():
+    """Static inventory from INVENTORY_FILE, or an empty inventory.
+
+    A missing or corrupt config file (or a non-object document) must not
+    raise out of an API handler; callers render the empty shape instead.
+    """
+    try:
+        with open(INVENTORY_FILE, "r") as f:
+            static_inventory = _normalize_inventory(json.load(f))
+    except Exception as exc:
+        logger.info(
+            f"Dashboard: static inventory unavailable ({exc}); using empty inventory."
+        )
+        return {"store_name": "", "items": []}
+    if static_inventory is None:
+        logger.info(
+            "Dashboard: static inventory had a malformed shape; using empty inventory."
+        )
+        return {"store_name": "", "items": []}
+    return static_inventory
+
+
+def _fetch_inventory():
+    """Inventory for the dashboard: live POS cache, else static config, else empty.
+
+    A Redis outage (or a corrupt cache payload) must not take the page
+    down together with the cache; the static config is the fallback.
+    """
+    try:
+        import redis
+
+        client = redis.Redis(
+            host=os.environ.get("REDIS_HOST", "localhost"), port=6379, db=0
+        )
+        live_inventory_bytes = client.get("live_inventory")
+        if live_inventory_bytes:
+            live_inventory = _normalize_inventory(
+                json.loads(live_inventory_bytes.decode("utf-8"))
+            )
+            if live_inventory is not None:
+                return live_inventory, (
+                    "<span class='badge live'>Live POS Cache</span>"
+                )
+            logger.info(
+                "Dashboard: live inventory had a malformed shape; using static config."
+            )
+    except Exception as exc:
+        logger.info(
+            f"Dashboard: live inventory unavailable ({exc}); using static config."
+        )
+    return _read_static_inventory(), (
+        "<span class='badge static'>Static Config</span>"
+    )
 
 
 @app.get("/", response_class=HTMLResponse)
@@ -62,29 +154,24 @@ async def read_dashboard():
     f_objection = funnel_data.get("OBJECTION_RAISED", 0)
     f_converted = funnel_data.get("CONVERTED", 0)
 
-    # Fetch Inventory
-    import redis
-
-    r = redis.Redis(host=os.environ.get("REDIS_HOST", "localhost"), port=6379, db=0)
-
-    live_inventory_bytes = r.get("live_inventory")
-    if live_inventory_bytes:
-        inventory_data = json.loads(live_inventory_bytes.decode("utf-8"))
-        source_label = "<span class='badge live'>Live POS Cache</span>"
-    else:
-        with open(INVENTORY_FILE, "r") as f:
-            inventory_data = json.load(f)
-            source_label = "<span class='badge static'>Static Config</span>"
+    # Fetch Inventory (live POS cache with static-config fallback)
+    inventory_data, source_label = _fetch_inventory()
 
     # Build Inventory HTML Table
     inv_rows = ""
     for item in inventory_data.get("items", []):
         stock = item.get("stock_level", "N/A")
-        price = item.get("price_usd", 0.0)
+        price = _dashboard_price(item.get("price_usd", 0.0))
         name = item.get("product_name", "Unknown")
-        usps = "<br>".join(item.get("unique_selling_points", []))
-        inv_rows += f"<tr><td>{name}</td><td>${price:.2f}</td><td>{stock}</td><td>{usps}</td></tr>"
+        usp_list = item.get("unique_selling_points", [])
+        if isinstance(usp_list, str):
+            usp_list = [usp_list]
+        elif not isinstance(usp_list, (list, tuple)):
+            usp_list = []
+        usps = "<br>".join(html.escape(str(usp)) for usp in usp_list)
+        inv_rows += f"<tr><td>{html.escape(str(name))}</td><td>${price:.2f}</td><td>{html.escape(str(stock))}</td><td>{usps}</td></tr>"
 
+    strat_json = json.dumps(strategy_data).replace("</", "<\\/")
     html_content = f"""
     <!DOCTYPE html>
     <html lang="en">
@@ -150,7 +237,7 @@ async def read_dashboard():
         </div>
 
         <div class="card">
-            <h2>Current Inventory (Store: {inventory_data['store_name']}) - {source_label}</h2>
+            <h2>Current Inventory (Store: {html.escape(str(inventory_data.get('store_name', '')))}) - {source_label}</h2>
             <table>
                 <thead>
                     <tr>
@@ -194,7 +281,7 @@ async def read_dashboard():
 
             // Strategy Chart
             const ctxStrategy = document.getElementById('strategyChart').getContext('2d');
-            const stratData = {json.dumps(strategy_data)};
+            const stratData = {strat_json};
             new Chart(ctxStrategy, {{
                 type: 'doughnut',
                 data: {{
@@ -215,12 +302,21 @@ async def read_dashboard():
 
 @app.get("/api/inventory")
 async def get_inventory():
-    with open(INVENTORY_FILE, "r") as f:
-        return json.load(f)
+    return _read_static_inventory()
 
 
 @app.post("/api/inventory")
 async def update_inventory(inventory: InventoryUpdate):
+    # Reject non-finite/negative prices before writing: json.dump would
+    # otherwise store bare NaN/Infinity in the shared inventory config,
+    # which strict parsers reject and the LLM prompt renders verbatim.
+    for item in inventory.items:
+        price = item.price_usd
+        if isinstance(price, bool) or not math.isfinite(price) or price < 0:
+            raise HTTPException(
+                status_code=422,
+                detail=f"price_usd for {item.product_name!r} must be a finite, non-negative number.",
+            )
     try:
         with open(INVENTORY_FILE, "w") as f:
             json.dump(inventory.dict(), f, indent=2)
