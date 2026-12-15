@@ -22,7 +22,7 @@ def test_valid_promo_still_renders():
         PACKET,
         matched_promos=[{"rule_name": "Rain Sale", "discount_percent": 20, "description": "jackets"}],
     )
-    assert "Rain Sale: 20% off (jackets)" in _text(parts)
+    assert "Rain Sale: 20.0% off (jackets)" in _text(parts)
     assert "Matched Dynamic Promotional Triggers" in _text(parts)
 
 
@@ -31,7 +31,7 @@ def test_non_dict_promo_entries_are_dropped():
         PACKET,
         matched_promos=[None, "oops", 42, {"rule_name": "Rain Sale", "discount_percent": 20}],
     )
-    assert "Rain Sale: 20% off" in _text(parts)
+    assert "Rain Sale: 20.0% off" in _text(parts)
 
 
 def test_non_list_promos_are_ignored():

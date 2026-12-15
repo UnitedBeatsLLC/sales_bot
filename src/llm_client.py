@@ -67,6 +67,21 @@ def _safe_float(value: Any, default: float = 0.0) -> float:
     return result if math.isfinite(result) else default
 
 
+def _promo_discount_percent(promo: Any) -> float:
+    """Promo discount as a percent in [0, 100]; malformed uses 0.0.
+
+    Promotions come from the hand-editable ``config/inventory.json``
+    (Python's ``json`` accepts bare ``NaN``/``Infinity`` there), and the
+    hub writer's validation does not cover hand edits. Rendering the
+    raw value put ``nan%``/``inf%`` into the LLM prompt and into the
+    spoken fallback pitch. Mirrors the finite checks in
+    ``_safe_float``/``hub._validated_price`` (discounts capped at 100%).
+    """
+    if not isinstance(promo, dict):
+        return 0.0
+    return min(100.0, max(0.0, _safe_float(promo.get("discount_percent"), default=0.0)))
+
+
 def _packet_temperature(value: Any) -> float:
     """Sampling temperature in [0.0, 2.0]; malformed values use 0.8.
 
@@ -77,23 +92,39 @@ def _packet_temperature(value: Any) -> float:
     return min(2.0, max(0.0, _safe_float(value, default=0.8)))
 
 
+def _prompt_override(value: Any) -> str:
+    """System-prompt override as text; only a string may replace the prompt.
+
+    Detection packets arrive as decoded JSON, so a producer can send a
+    dict, list, number, or bool where the hub form sends text. The old
+    ``str(value or "")`` stringified those containers, so a malformed
+    packet silently replaced the whole system prompt with its repr
+    (e.g. ``"{'role': 'x'}"``) instead of keeping the constructed
+    prompt. Mirrors the string-only coercion for ``proximity`` in
+    ``format_multimodal_user_content``: non-strings mean no override.
+    """
+    return value.strip() if isinstance(value, str) else ""
+
+
 def _parse_tts_latency_ms(raw: Any) -> int:
     """Latency metric as non-negative int ms; malformed values degrade to 0.
 
     A bad TTS_LATENCY_METRIC payload (non-numeric text, invalid UTF-8, a
     float string, or a non-bytes payload) must not raise out of the hub
-    logging task and silently drop the whole interaction log.
+    logging task and silently drop the whole interaction log. A direct
+    non-finite float raises OverflowError (not ValueError) on int(), so
+    that must be caught too; bools count as junk, not 1 ms.
     """
     if isinstance(raw, bytes):
         try:
             raw = raw.decode("utf-8")
         except (UnicodeDecodeError, ValueError):
             return 0
-    if raw is None:
+    if raw is None or isinstance(raw, bool):
         return 0
     try:
         return max(0, int(raw))
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         pass
     try:
         return max(0, int(float(raw)))
@@ -359,8 +390,13 @@ def format_multimodal_user_content(
         customer_packet = {}
     attributes_str = ", ".join(_packet_attributes(customer_packet))
     proximity = customer_packet.get("proximity", "near")
-    distance_m = customer_packet.get("distance_m", "")
-    dwell_time_s = customer_packet.get("dwell_time_s", 0.0)
+    if not isinstance(proximity, str):
+        proximity = "near"
+    # Render the same coerced numbers the persona/scarcity logic uses:
+    # a raw non-finite dwell/distance rendered "nanm"/"infs" into the
+    # prompt even though derive_* had already degraded it safely.
+    distance_m = _safe_float(customer_packet.get("distance_m", 1.8), default=1.8)
+    dwell_time_s = _safe_float(customer_packet.get("dwell_time_s", 0.0))
 
     urgency_level, scarcity_directive = derive_scarcity_and_urgency(customer_packet)
     persona_data = derive_customer_persona(customer_packet)
@@ -381,7 +417,7 @@ def format_multimodal_user_content(
         else []
     )
     if valid_promos:
-        promo_descriptions = [f"{p.get('rule_name')}: {p.get('discount_percent')}% off ({p.get('description', '')})" for p in valid_promos]
+        promo_descriptions = [f"{p.get('rule_name')}: {_promo_discount_percent(p)}% off ({p.get('description', '')})" for p in valid_promos]
         prompt_text += f"Matched Dynamic Promotional Triggers for Customer Context:\n- " + "\n- ".join(promo_descriptions) + "\n"
         prompt_text += "Autonomously weave the matched promotional discount and scarcity incentive into your opening pitch.\n"
 
@@ -419,7 +455,7 @@ async def generate_sales_response(sys_prompt: str, customer_packet: Dict[str, An
     api_key, _ = get_system_config()
 
     temperature = _packet_temperature(customer_packet.get("temperature", 0.8))
-    override_prompt = str(customer_packet.get("system_prompt_override") or "").strip()
+    override_prompt = _prompt_override(customer_packet.get("system_prompt_override"))
     if override_prompt:
         sys_prompt = override_prompt
 
@@ -466,7 +502,7 @@ async def generate_sales_response(sys_prompt: str, customer_packet: Dict[str, An
     promo_hook = ""
     if matched_promos:
         top_promo = matched_promos[0]
-        promo_hook = f" Plus, your visit qualifies for our {top_promo.get('rule_name')} offering {top_promo.get('discount_percent')}% off today!"
+        promo_hook = f" Plus, your visit qualifies for our {top_promo.get('rule_name')} offering {_promo_discount_percent(top_promo)}% off today!"
 
     if persona_data["persona"] == "Athletic / Commuter":
         pitch = "Hey there, love the athletic look—if you're out tracking steps today, you need to check out our newest ultralight SonicStride runners."
