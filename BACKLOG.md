@@ -5,7 +5,8 @@ This backlog outlines the necessary engineering tasks to scale the Project Siren
 ## High Priority (Critical for Stability)
 
 - [ ] **Redis Payload Optimization:** Refactor `vision.py` and `llm_client.py` to utilize RAM disk (`/tmpfs`) for image passing instead of embedding base64 strings directly in Redis pub/sub payloads.
-- [ ] **Audio Queue Manager:** Replace the `subprocess` + `aplay` execution in `audio_output.py` with a dedicated thread-safe audio queue using `pyaudio` to ensure smooth TTS playback of rapid chunks.
+- [x] **Audio Queue Manager:** Dedicated `AudioQueueManager` in `audio_output.py` — Redis intake only enqueues, one worker speaks strictly FIFO, speaker failures are isolated/counted, and the bounded queue (32) drops new chunks instead of blocking or growing memory. Verified by `tests/test_audio_queue.py`.
+- [ ] **PyAudio Device Layer (follow-up):** Replace the Piper -> `aplay` subprocess speaker inside `_speak_chunk` with `pyaudio` only after on-hardware (Pi) validation; the queue manager above is the seam for that swap.
 - [x] **API Rate Limit Handling:** Exponential backoff and retry logic in `llm_client.py` for OpenAI HTTP 429 errors (3 attempts, 0.5s/1.0s delays, fallback after exhaustion; non-429 errors are not retried). Verified by `tests/test_llm_rate_limit.py`.
 
 ## Medium Priority (Performance & UX)

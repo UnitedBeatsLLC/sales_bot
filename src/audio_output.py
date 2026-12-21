@@ -74,6 +74,73 @@ def _aplay_argv():
     return ["aplay", "-q"]
 
 
+class AudioQueueManager:
+    """Single-worker FIFO queue between Redis intake and the speaker.
+
+    The listener used to await Piper/aplay inline, so one slow chunk
+    stalled intake of the next ``AUDIO_CHUNK_READY`` messages. Intake
+    now only enqueues: chunks are spoken strictly in publish order by
+    one worker (no overlapping speech), a failing chunk is counted and
+    skipped instead of killing playback, and a bounded queue drops new
+    chunks (counted) rather than growing memory on a stuck speaker.
+    The speaker itself stays the no-shell Piper -> aplay path in
+    ``_speak_chunk``; swapping that device layer for PyAudio needs
+    on-hardware validation and is not claimed here.
+    """
+
+    def __init__(self, speak=None, maxsize: int = 32):
+        self._speak = speak
+        self._queue: asyncio.Queue = asyncio.Queue(maxsize=max(1, int(maxsize)))
+        self.worker_task: asyncio.Task | None = None
+        self._accepting = False
+        self.spoken_count = 0
+        self.error_count = 0
+        self.dropped_count = 0
+
+    async def start(self) -> None:
+        if self.worker_task is not None and not self.worker_task.done():
+            return
+        self._accepting = True
+        self.worker_task = asyncio.create_task(self._run())
+
+    async def enqueue(self, chunk) -> bool:
+        """Queue one chunk without waiting for speech; False if dropped."""
+        if not self._accepting:
+            self.dropped_count += 1
+            return False
+        try:
+            self._queue.put_nowait(chunk)
+        except asyncio.QueueFull:
+            self.dropped_count += 1
+            logger.info("[Audio Output] Queue full; dropping audio chunk.")
+            return False
+        return True
+
+    async def join(self) -> None:
+        await self._queue.join()
+
+    async def stop(self) -> None:
+        self._accepting = False
+        if self.worker_task is not None:
+            self.worker_task.cancel()
+            await asyncio.gather(self.worker_task, return_exceptions=True)
+
+    async def _run(self) -> None:
+        while True:
+            chunk = await self._queue.get()
+            try:
+                speak = self._speak if self._speak is not None else _speak_chunk
+                await speak(chunk)
+                self.spoken_count += 1
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                self.error_count += 1
+                logger.info(f"[Audio Output] Error running piper: {exc}")
+            finally:
+                self._queue.task_done()
+
+
 async def _speak_chunk(chunk):
     """Speak one chunk by piping Piper into aplay without a shell.
 
@@ -101,6 +168,7 @@ async def _speak_chunk(chunk):
 
 async def process_audio_chunks():
     pubsub = None
+    queue_manager = AudioQueueManager()
     try:
         pubsub = r.pubsub()
         await pubsub.subscribe(*AUDIO_CHANNELS)
@@ -108,6 +176,8 @@ async def process_audio_chunks():
 
         # Simple check if binary exists
         piper_available = os.path.isfile(PIPER_EXEC)
+        if piper_available:
+            await queue_manager.start()
 
         async for message in pubsub.listen():
             if message["type"] != "message":
@@ -120,10 +190,9 @@ async def process_audio_chunks():
                 logger.info(f"[Audio Output] Speaking: {chunk}")
 
                 if piper_available:
-                    try:
-                        await _speak_chunk(chunk)
-                    except Exception as e:
-                        logger.info(f"[Audio Output] Error running piper: {e}")
+                    # Intake never waits for speech; the queue worker
+                    # plays chunks FIFO and isolates speaker failures.
+                    await queue_manager.enqueue(chunk)
                 else:
                     # Fallback to simple print if piper is not built yet
                     pass
@@ -134,6 +203,7 @@ async def process_audio_chunks():
     except asyncio.CancelledError:
         logger.info(f"[Audio Output] Cancelled for node {NODE_ID}.")
     finally:
+        await queue_manager.stop()
         if pubsub is not None:
             await _release_pubsub(pubsub)
         await r.aclose()

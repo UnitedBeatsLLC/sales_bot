@@ -22,7 +22,7 @@
 - [ ] **Redis payload still embeds base64 JPEG** — `src/vision.py` `_encode_frame_b64` + `frame_data` in the `CUSTOMER_DETECTED` packet (mock and real loops). Open `BACKLOG.md` "Redis Payload Optimization" item; move frames to RAM-disk/file reference. Also entangled with the P0 privacy ruling, so no refactor without Robert's direction.
 
 ## P1 — reported in BACKLOG.md, not yet verified in code
-- [ ] Audio queue manager: replace `subprocess` + `aplay` in `audio_output.py` with thread-safe `pyaudio` queue.
+- [x] Audio queue manager: `AudioQueueManager` in `audio_output.py` decouples Redis intake from speech (FIFO single worker, failure isolation, bounded 32-chunk queue with counted drops). Verified: audio slice **16 passed**. PyAudio replacement of the Piper/`aplay` speaker remains a separate on-hardware follow-up in `BACKLOG.md`.
 - [x] API rate-limit handling: exponential backoff/retry for OpenAI HTTP 429 in `llm_client.py` — `_is_rate_limit_error` + bounded `_create_chat_completion` (3 attempts, 0.5s/1.0s), non-429 fails fast, fallback after exhaustion. Verified: `tests/test_llm_rate_limit.py` + `test_llm_config_api_key.py` + `test_conversation.py` = **20 passed**.
 - [ ] SQLite connection pooling in `analytics.py`; semantic caching; TensorRT quantization (see `BACKLOG.md`).
 
