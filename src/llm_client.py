@@ -561,6 +561,48 @@ def format_multimodal_user_content(
     return content_parts
 
 
+_RATE_LIMIT_MAX_ATTEMPTS = 3
+_RATE_LIMIT_BASE_DELAY_S = 0.5
+
+
+def _is_rate_limit_error(exc: BaseException) -> bool:
+    """True for OpenAI HTTP 429s; every other API error fails fast.
+
+    The SDK's ``RateLimitError`` carries ``status_code == 429`` (and
+    test doubles often carry only the message), so accept the status
+    attribute, the class name, or a ``429`` in the message. Auth and
+    other 4xx/5xx errors are not retried: replaying them only delays
+    the deterministic fallback.
+    """
+    status = getattr(exc, "status_code", None)
+    if status is None:
+        status = getattr(exc, "status", None)
+    if status == 429:
+        return True
+    if "ratelimit" in type(exc).__name__.lower().replace("_", ""):
+        return True
+    return "429" in str(exc)
+
+
+async def _create_chat_completion(client, **kwargs):
+    """Create a chat completion, retrying only 429s with backoff.
+
+    Bounded at ``_RATE_LIMIT_MAX_ATTEMPTS`` total attempts with
+    exponential delays (0.5s, 1.0s). The last 429 (and any non-429
+    error) propagates so the caller reaches its fallback exactly once.
+    Cancellation is never swallowed.
+    """
+    for attempt in range(_RATE_LIMIT_MAX_ATTEMPTS):
+        try:
+            return await client.chat.completions.create(**kwargs)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            if not _is_rate_limit_error(exc) or attempt == _RATE_LIMIT_MAX_ATTEMPTS - 1:
+                raise
+            await asyncio.sleep(_RATE_LIMIT_BASE_DELAY_S * (2 ** attempt))
+
+
 async def generate_sales_response(sys_prompt: str, customer_packet: Dict[str, Any]) -> str:
     """
     Generates the sales pitch based on system prompt, customer context, and dynamic scarcity elements.
@@ -590,7 +632,8 @@ async def generate_sales_response(sys_prompt: str, customer_packet: Dict[str, An
             client = AsyncOpenAI(api_key=api_key)
             user_content = format_multimodal_user_content(customer_packet, matched_promos=matched_promos)
 
-            response = await client.chat.completions.create(
+            response = await _create_chat_completion(
+                client,
                 model="gpt-4o-mini",
                 messages=[
                     {"role": "system", "content": sys_prompt},

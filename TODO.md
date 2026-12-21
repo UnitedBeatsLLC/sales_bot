@@ -16,13 +16,14 @@
 - [x] Live hub smoke re-verified with Basic auth (defaults `admin`/`password` from `hub/main.py`, env-overridable): `GET /api/status` 200 `healthy` v1.5.1 (`mock_vision:true`, `has_openai_key:true` from the known config location, value never read); `GET /` 200 (96,618 bytes, `Hub v1.5.1` badge); OpenAPI enumerates 29 HTTP paths matching the code route manifest (plus `/ws/events` WebSocket). Unauthenticated requests correctly return 401. Hub stopped by PID.
 - [ ] Full Edge CDP interactive route crawl + Muse.ai dual-agent sweep: still blocked — no CDP driver in this harness to drive the Edge tab, Muse tab `74D3612A…` present (title `Muse`) but thread-to-repo binding **unknown**, no `sales_bot` hub tab open. HTTP-level route enumeration above is the verified substitute this pass.
 - [x] Cycle 8 re-verified: scoped slice **13 passed** in 133s (dashboard/vision/shutdown-guard/tray); hub smoke healthy v1.5.1, `/` 200 with badge, unauth 401, 29 OpenAPI paths; hub stopped by PID. Full suite still not re-run under host CPU saturation — 529-pass remains prior-cycle only.
+- [ ] Cycle 9 (2026-12-21, read-only): shell sandbox down (`windows_elevated setup_required`) — git/tests/build/commit did not run; CDP `:9222` 200 (58,140 bytes, truncated list) so Muse-tab presence is **unknown** this pass; Redis base64 payload re-verified at `src/vision.py:426`/`:487`. Docs updated in `HANDOFF.md` but **uncommitted** until the sandbox returns.
 
 ## P1 — verified from code
 - [ ] **Redis payload still embeds base64 JPEG** — `src/vision.py` `_encode_frame_b64` + `frame_data` in the `CUSTOMER_DETECTED` packet (mock and real loops). Open `BACKLOG.md` "Redis Payload Optimization" item; move frames to RAM-disk/file reference. Also entangled with the P0 privacy ruling, so no refactor without Robert's direction.
 
 ## P1 — reported in BACKLOG.md, not yet verified in code
 - [ ] Audio queue manager: replace `subprocess` + `aplay` in `audio_output.py` with thread-safe `pyaudio` queue.
-- [ ] API rate-limit handling: exponential backoff/retry for OpenAI HTTP 429 in `llm_client.py`.
+- [x] API rate-limit handling: exponential backoff/retry for OpenAI HTTP 429 in `llm_client.py` — `_is_rate_limit_error` + bounded `_create_chat_completion` (3 attempts, 0.5s/1.0s), non-429 fails fast, fallback after exhaustion. Verified: `tests/test_llm_rate_limit.py` + `test_llm_config_api_key.py` + `test_conversation.py` = **20 passed**.
 - [ ] SQLite connection pooling in `analytics.py`; semantic caching; TensorRT quantization (see `BACKLOG.md`).
 
 ## P2 — long horizon (keep warm, Tier 3)
