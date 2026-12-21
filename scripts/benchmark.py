@@ -1,11 +1,40 @@
 import asyncio
 import httpx
+import os
 import time
 import statistics
 import json
 
 URL = "http://localhost:8000/api/log_interaction"
 NUM_REQUESTS = 1000
+
+
+def _percentile_ms(sorted_ms, percentile):
+    """Percentile of sorted latencies; a single sample is its own percentile.
+
+    ``statistics.quantiles`` raises ``StatisticsError`` below two data
+    points, so a run with exactly one successful request crashed while
+    building the report instead of reporting that one latency.
+    """
+    if not sorted_ms:
+        raise ValueError("no latencies to summarize")
+    if len(sorted_ms) == 1:
+        return float(sorted_ms[0])
+    return statistics.quantiles(sorted_ms, n=100)[percentile - 1]
+
+
+def _write_report(report, path="metrics/perf_v0.1.0.txt"):
+    """Write the benchmark report, creating the metrics dir when missing.
+
+    A fresh checkout (or a run from another working directory) has no
+    ``metrics/`` directory, so the bare ``open(..., "w")`` raised after
+    every request had already completed and the results were lost.
+    """
+    directory = os.path.dirname(path)
+    if directory:
+        os.makedirs(directory, exist_ok=True)
+    with open(path, "w") as f:
+        f.write(report)
 
 async def make_request(client, payload):
     import base64
@@ -57,10 +86,10 @@ async def main():
         latencies_ms = [l * 1000 for l in latencies]
         latencies_ms.sort()
 
-        p50 = statistics.quantiles(latencies_ms, n=100)[49]
-        p90 = statistics.quantiles(latencies_ms, n=100)[89]
-        p95 = statistics.quantiles(latencies_ms, n=100)[94]
-        p99 = statistics.quantiles(latencies_ms, n=100)[98]
+        p50 = _percentile_ms(latencies_ms, 50)
+        p90 = _percentile_ms(latencies_ms, 90)
+        p95 = _percentile_ms(latencies_ms, 95)
+        p99 = _percentile_ms(latencies_ms, 99)
 
         report = f"""# Performance Benchmark: v0.1.0
 
@@ -90,8 +119,7 @@ async def main():
 
         print(report)
 
-        with open("metrics/perf_v0.1.0.txt", "w") as f:
-            f.write(report)
+        _write_report(report)
 
 if __name__ == "__main__":
     asyncio.run(main())

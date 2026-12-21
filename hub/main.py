@@ -1,6 +1,7 @@
 import sys
 import os
 import json
+import base64
 import datetime
 import math
 
@@ -56,9 +57,26 @@ async def lifespan(app: FastAPI):
 app = FastAPI(title="Project Sirens Dashboard", lifespan=lifespan)
 security = HTTPBasic()
 
+def _secrets_match(provided, expected) -> bool:
+    """Timing-safe credential match that tolerates non-ASCII text.
+
+    ``secrets.compare_digest`` raises ``TypeError`` when either string
+    holds non-ASCII characters, so a login attempt with such a username
+    or password (or an admin credential configured with one) raised out
+    of the auth check as a 500 instead of a clean 401, and out of the
+    WebSocket handshake instead of the 4401 close. Comparing the UTF-8
+    encodings keeps the timing-safe equality for any text; non-string
+    values never match.
+    """
+    if not isinstance(provided, str) or not isinstance(expected, str):
+        return False
+    return secrets.compare_digest(
+        provided.encode("utf-8"), expected.encode("utf-8")
+    )
+
 def get_current_username(credentials: HTTPBasicCredentials = Depends(security)):
-    correct_username = secrets.compare_digest(credentials.username, os.getenv("ADMIN_USER", "admin"))
-    correct_password = secrets.compare_digest(credentials.password, os.getenv("ADMIN_PASS", "password"))
+    correct_username = _secrets_match(credentials.username, os.getenv("ADMIN_USER", "admin"))
+    correct_password = _secrets_match(credentials.password, os.getenv("ADMIN_PASS", "password"))
     if not (correct_username and correct_password):
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
@@ -66,6 +84,36 @@ def get_current_username(credentials: HTTPBasicCredentials = Depends(security)):
             headers={"WWW-Authenticate": "Basic"},
         )
     return credentials.username
+
+def _websocket_authorized(websocket: WebSocket) -> bool:
+    """True only when the WS handshake carries the dashboard Basic credentials.
+
+    Every HTTP route requires ``get_current_username``, but the
+    WebSocket route cannot use that dependency, and it used to accept
+    any client: anyone who could reach the hub received the live CRM
+    feed (attributes, pitches, lead flags, follow-up notes) with no
+    credentials at all. Browsers send the cached Basic credentials
+    for the origin on the handshake, and the test client sends its
+    configured header, so the authorized dashboard flow is unchanged.
+    Malformed headers (bad scheme, bad base64, non-UTF-8, no colon)
+    count as unauthorized rather than raising out of the handshake.
+    """
+    auth = websocket.headers.get("authorization", "")
+    if not isinstance(auth, str):
+        return False
+    scheme, _, encoded = auth.partition(" ")
+    if scheme.lower() != "basic" or not encoded.strip():
+        return False
+    try:
+        decoded = base64.b64decode(encoded.strip(), validate=True).decode("utf-8")
+    except Exception:
+        return False
+    username, sep, password = decoded.partition(":")
+    if not sep:
+        return False
+    correct_username = _secrets_match(username, os.getenv("ADMIN_USER", "admin"))
+    correct_password = _secrets_match(password, os.getenv("ADMIN_PASS", "password"))
+    return bool(correct_username and correct_password)
 
 os.makedirs("hub/templates", exist_ok=True)
 
@@ -105,6 +153,25 @@ def _bandit_insights_for_framework(framework_stats, fw_target):
         "guidance": f"Bandit optimization active with empirical win rate {win_rate:.1f}%. Prioritize high-conversion value hooks.",
         "confidence_interval": f"[{ci_lower:.1f}% - {ci_upper:.1f}%]"
     }
+
+def _framework_selection_mode(value):
+    """Simulation framework selection: "auto", an explicit name, or "".
+
+    The dashboard select sends exactly ``auto`` or a framework name, but
+    a direct POST can pad or capitalize the sentinel (``" auto "``,
+    ``"AUTO"``). Comparing the raw value against ``"auto"`` then treated
+    the sentinel as an explicit framework literally named ``auto``: the
+    bandit never allocated, and the LLM prompt was told the primary
+    framework is ``auto``. Only the stripped, case-insensitive sentinel
+    means auto; explicit framework names keep their case.
+    """
+    if not isinstance(value, str):
+        return ""
+    text = value.strip()
+    if not text:
+        return ""
+    return "auto" if text.lower() == "auto" else text
+
 
 def _clamp_bandit_param(value, low, high, current):
     """Bandit form/API value clamped to [low, high]; malformed keeps current.
@@ -146,12 +213,71 @@ def _validated_price(value, label, maximum=None):
     return result
 
 
+def _validated_feedback_score(value):
+    """Feedback score as an int on the 1-5 staff rating scale.
+
+    The dashboard buttons submit only 1 (poor) or 5 (effective), and
+    ``/api/analytics/summary`` averages scores ``> 0`` as a 1-5 rating,
+    but ``submit_feedback`` stored any posted integer: a direct POST of
+    999 (or a negative) skewed that average and the CSV export far off
+    the scale the staff believe they are reading. Junk raises
+    ValueError, which the handler surfaces as the dashboard error page
+    before any row is touched. Bools count as junk, not as 1.
+    """
+    if isinstance(value, bool) or value is None:
+        raise ValueError("feedback_score must be an integer between 1 and 5.")
+    if isinstance(value, int):
+        result = value
+    elif isinstance(value, float):
+        if not math.isfinite(value) or not value.is_integer():
+            raise ValueError("feedback_score must be an integer between 1 and 5.")
+        result = int(value)
+    elif isinstance(value, str):
+        try:
+            result = int(value.strip())
+        except ValueError:
+            raise ValueError("feedback_score must be an integer between 1 and 5.") from None
+    else:
+        raise ValueError("feedback_score must be an integer between 1 and 5.")
+    if not 1 <= result <= 5:
+        raise ValueError("feedback_score must be an integer between 1 and 5.")
+    return result
+
+
+def _coerced_tts_latency_ms(value):
+    """TTS latency as a non-negative int ms that fits the SQLite column.
+
+    ``POST /api/log_interaction`` stored the posted integer verbatim, so
+    a negative latency skewed ``/api/analytics/summary`` below zero and
+    an integer past the SQLite INTEGER range raised on commit, turning
+    an otherwise valid interaction into a 500 with the row rolled back.
+    Mirrors ``src/llm_client._parse_tts_latency_ms`` (negative clamps to
+    0, bools/junk count as 0); the upper clamp is the SQLite INTEGER max
+    so the bind itself can never overflow.
+    """
+    if isinstance(value, bool) or value is None:
+        return 0
+    try:
+        result = int(value)
+    except (TypeError, ValueError, OverflowError):
+        try:
+            result = int(float(value))
+        except (TypeError, ValueError, OverflowError):
+            return 0
+    return min(max(0, result), 9223372036854775807)
+
+
 def get_config_path(filename):
     if os.path.exists(f"config/{filename}"):
         return f"config/{filename}"
     elif os.path.exists(f"../config/{filename}"):
         return f"../config/{filename}"
-    return f"../config/{filename}"
+    # Neither location has the file yet (e.g. system_config.json on a
+    # fresh checkout). The hub always runs from the project root
+    # (scripts/run_hub.sh, tray ServerManager cwd), so a new file must
+    # be created under config/ here -- returning the parent path made
+    # the first settings save write (or fail) outside the project.
+    return f"config/{filename}"
 
 def _ensure_config_dict(data, fallback):
     """Loaded config as a dict; a non-object JSON document degrades to fallback."""
@@ -172,26 +298,283 @@ def _mutable_config_list(config, key):
         config[key] = value
     return value
 
+def _display_number(value, default=0.0):
+    """Display number as a finite float; malformed or non-finite uses default.
+
+    Mirrors ``src/dashboard._dashboard_price``: a hand-edited inventory
+    can hold ``nan``/``inf`` (Python's ``json`` accepts bare
+    ``NaN``/``Infinity``), which the template rendered verbatim as
+    ``$nan``/``nan% OFF``. Bools and junk degrade to the default.
+    """
+    if isinstance(value, bool) or value is None:
+        return default
+    try:
+        result = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return default
+    return result if math.isfinite(result) else default
+
+
+def _display_text(value, default=""):
+    """Display text as a string; containers and non-finite numbers use default."""
+    if isinstance(value, str):
+        return value
+    if isinstance(value, bool) or value is None:
+        return default
+    if isinstance(value, int):
+        return str(value)
+    if isinstance(value, float):
+        return str(value) if math.isfinite(value) else default
+    return default
+
+
+def _display_usps(value):
+    """Selling points as a list of strings; a lone string is one point.
+
+    The template iterates this field, so a hand-edited string value
+    rendered one bullet per character. Mirrors
+    ``src/pos_client._item_usps``.
+    """
+    if isinstance(value, str):
+        return [value] if value.strip() else []
+    if isinstance(value, (list, tuple)):
+        return [str(v) for v in value if v is not None and str(v).strip()]
+    return []
+
+
+def _display_text_list(value):
+    """Prompt text entries safe for the dashboard template.
+
+    ``read_root`` passed tactics/constraints from the hand-editable
+    ``config/prompt_modifiers.json`` straight to the template, so a list
+    holding a dict/None/non-finite number rendered as its repr (and the
+    delete form then submitted that repr, which never matched the stored
+    entry). Mirrors ``src/llm_client._prompt_list``: a lone string is one
+    entry, plain numbers keep their text form, and containers, bools,
+    None, and non-finite numbers are dropped. The stored config is not
+    mutated.
+    """
+    if isinstance(value, str):
+        return [value] if value.strip() else []
+    if isinstance(value, (list, tuple)):
+        return [
+            text
+            for entry in value
+            if (text := _display_text(entry, "")) and text.strip()
+        ]
+    return []
+
+
+def _matches_displayed_entry(stored, submitted):
+    """True when a stored entry's displayed text equals the submitted text.
+
+    Delete forms submit the text the dashboard rendered (_display_text_list),
+    so a stored number like 42 must match the submitted "42"; entries with
+    no display text (containers, bools, non-finite numbers) render no
+    delete button and never match.
+    """
+    text = _display_text(stored, "")
+    return bool(text) and text == submitted
+
+
+def _display_items(items):
+    """Inventory items safe for the dashboard template.
+
+    Non-dict entries are dropped, prices are finite floats, and
+    selling points are always a list, so malformed config entries
+    degrade instead of rendering ``$nan`` or per-character bullets.
+    The stored config is not mutated.
+    """
+    if not isinstance(items, (list, tuple)):
+        return []
+    display = []
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        entry = dict(item)
+        entry["product_name"] = _display_text(item.get("product_name"), "Unknown") or "Unknown"
+        entry["price_usd"] = _display_number(item.get("price_usd"), 0.0)
+        entry["unique_selling_points"] = _display_usps(item.get("unique_selling_points", []))
+        display.append(entry)
+    return display
+
+
+def _display_promotions(promotions):
+    """Promotion rules safe for the dashboard template.
+
+    Non-dict entries are dropped and the discount is a finite percent
+    in [0, 100], mirroring ``src/llm_client._promo_discount_percent``,
+    so the template never renders ``nan% OFF``. Each entry keeps its
+    ``_stored_index``: dropping a malformed entry shifts the display
+    positions, so the delete form must target the stored position,
+    not the display position, or it removes the wrong promotion.
+    """
+    if not isinstance(promotions, (list, tuple)):
+        return []
+    display = []
+    for stored_index, promo in enumerate(promotions):
+        if not isinstance(promo, dict):
+            continue
+        entry = dict(promo)
+        entry["_stored_index"] = stored_index
+        entry["rule_name"] = _display_text(promo.get("rule_name"), "")
+        entry["discount_percent"] = min(100.0, max(0.0, _display_number(promo.get("discount_percent"), 0.0)))
+        entry["trigger_type"] = _display_text(promo.get("trigger_type"), "")
+        entry["threshold"] = _display_text(promo.get("threshold"), "")
+        entry["description"] = _display_text(promo.get("description"), "")
+        display.append(entry)
+    return display
+
+
+def _display_webhook_config(manager=None):
+    """Webhook config safe for the dashboard template and JSON responses.
+
+    Dispatch already coerces a hand-edited ``config/webhooks.json`` via
+    ``_webhook_enabled``/``_configured_events``/``_configured_url``/
+    ``_configured_secret``/``_timeout_seconds``, but ``read_root`` passed
+    the raw config to the template, where ``'NEW_INTERACTION' in
+    webhook_config.events`` raises when ``events`` is null or a number
+    and a string ``"false"`` renders RELAY: ACTIVE while dispatch stays
+    off. Returning the coerced values also keeps a non-finite
+    ``timeout_seconds`` from breaking JSON rendering of the config
+    endpoints. The stored config is not mutated.
+    """
+    mgr = webhook_manager if manager is None else manager
+    raw = mgr.config if isinstance(getattr(mgr, "config", None), dict) else {}
+    display = dict(raw)
+    display["enabled"] = mgr._webhook_enabled()
+    display["url"] = mgr._configured_url()
+    secret = mgr._configured_secret()
+    display["secret"] = secret if isinstance(secret, str) else ""
+    display["events"] = mgr._configured_events()
+    display["timeout_seconds"] = mgr._timeout_seconds()
+    return display
+
+
+def _interaction_timestamp_text(value):
+    """Interaction timestamp as display text; unusable values render empty.
+
+    ``mark_lead`` and the CSV export already guard a missing timestamp,
+    but ``read_root`` passed the raw ORM row to the template, which
+    formatted the raw timestamp value unconditionally. A NULL
+    timestamp (hand-edited ``sirens.db``, legacy row) or a string the
+    SQLite dialect returns unparsed raised out of rendering and took
+    the whole dashboard down for one bad row. Datetimes format as
+    before; strings pass through stripped; anything else is empty.
+    """
+    if isinstance(value, datetime.datetime):
+        return value.strftime('%Y-%m-%d %H:%M')
+    if isinstance(value, str):
+        return value.strip()
+    return ""
+
+
+def _interaction_timestamp_iso(value):
+    """Interaction timestamp as ISO text for exports; unusable is empty.
+
+    Mirrors ``_interaction_timestamp_text``: ``mark_lead`` and the CSV
+    export guarded only a missing timestamp (``if ... else ""``), so a
+    string the SQLite dialect returns unparsed (hand-edited or legacy
+    ``sirens.db`` row) raised ``AttributeError`` on ``.strftime`` /
+    ``.isoformat`` -- in ``mark_lead`` after the lead was already
+    committed, and in the export with no guard at all (500). Datetimes
+    keep their previous export format; strings pass through stripped.
+    """
+    if isinstance(value, datetime.datetime):
+        return value.isoformat()
+    if isinstance(value, str):
+        return value.strip()
+    return ""
+
+
+def _display_interactions(interactions):
+    """Interactions safe for the dashboard template.
+
+    Mirrors ``_display_items``/``_display_promotions``: the raw ORM rows
+    were rendered directly, so a NULL/non-finite ``tts_latency_ms`` or
+    ``feedback_score`` (SQLite type affinity can store a REAL in an
+    integer column of a hand-edited DB) raised on the ``> 0`` /
+    ``== 1`` template checks, and container text rendered as its repr.
+    Numbers degrade via ``_display_number``; text via ``_display_text``.
+    The stored rows are not mutated.
+    """
+    if not isinstance(interactions, (list, tuple)):
+        # ORM result sequences and other iterables: consume once.
+        try:
+            interactions = list(interactions)
+        except TypeError:
+            return []
+    display = []
+    for row in interactions:
+        display.append({
+            "id": row.id if isinstance(getattr(row, "id", None), int) and not isinstance(getattr(row, "id", None), bool) else 0,
+            "timestamp_text": _interaction_timestamp_text(getattr(row, "timestamp", None)),
+            "attributes": _display_text(getattr(row, "attributes", ""), ""),
+            "response": _display_text(getattr(row, "response", ""), ""),
+            "sales_framework": _display_text(getattr(row, "sales_framework", ""), "Unknown") or "Unknown",
+            "tts_latency_ms": _finite_stored_int(getattr(row, "tts_latency_ms", 0)),
+            "is_lead": bool(getattr(row, "is_lead", False)) if not isinstance(getattr(row, "is_lead", False), str) else getattr(row, "is_lead").strip().lower() in ("true", "1", "yes", "on"),
+            "follow_up_notes": _display_text(getattr(row, "follow_up_notes", ""), ""),
+            "feedback_score": _finite_stored_int(getattr(row, "feedback_score", 0)),
+        })
+    return display
+
+
+def _camera_index_text(value):
+    """Camera index as text, or None when the value is not a usable index.
+
+    ``CAMERA_INDEX`` arrives as an env string or as the raw
+    ``config/system_config.json`` value, so a hand-edited config can hold
+    JSON ``true``/``false``, a list, or junk text where the dashboard
+    badge, the settings number field, and ``/api/status`` expect a
+    non-negative integer. Stringifying those raw rendered ``True`` or
+    ``[1]`` as the camera. Only an int, an integral float, or integer
+    text counts; bools and everything else count as unset.
+    """
+    if isinstance(value, bool) or value is None:
+        return None
+    if isinstance(value, int):
+        return str(value) if value >= 0 else None
+    if isinstance(value, float):
+        return str(int(value)) if math.isfinite(value) and value.is_integer() and value >= 0 else None
+    if isinstance(value, str):
+        text = value.strip()
+        if not text:
+            return None
+        try:
+            number = int(text)
+        except ValueError:
+            try:
+                number = float(text)
+            except ValueError:
+                return None
+            return str(int(number)) if math.isfinite(number) and float(number).is_integer() and number >= 0 else None
+        return str(number) if number >= 0 else None
+    return None
+
+
 def _camera_index():
     """Camera index as text: system_config CAMERA_INDEX, else env, else 0.
 
     The dashboard header and settings form render ``camera_index`` and
     ``/api/status`` reports it, but ``read_root`` never put it in the
     template context, so the live-mode badge showed ``Cam ()`` and the
-    settings field was always blank.
+    settings field was always blank. An unusable file value falls back
+    to the env value (mirroring the null fallback), and an unusable env
+    value falls back to ``"0"``.
     """
-    camera_index = os.getenv("CAMERA_INDEX", "0")
+    camera_index = _camera_index_text(os.getenv("CAMERA_INDEX", "0")) or "0"
     sys_config_path = get_config_path("system_config.json")
     if os.path.exists(sys_config_path):
         try:
             with open(sys_config_path, "r") as f:
                 cfg = _ensure_config_dict(json.load(f), {})
-            cfg_camera = cfg.get("CAMERA_INDEX")
+            cfg_camera = _camera_index_text(cfg.get("CAMERA_INDEX"))
             if cfg_camera is not None:
                 camera_index = cfg_camera
         except Exception:
             pass
-    return str(camera_index)
+    return camera_index
 
 
 def _mock_vision_enabled(value):
@@ -237,6 +620,47 @@ def _use_mock_vision():
     return "True" if _mock_vision_enabled(value) else "False"
 
 
+def _status_api_key(value, fallback):
+    """Status API key as text; a non-string config value keeps the fallback.
+
+    Mirrors ``src/llm_client._config_api_key``: a hand-edited
+    ``config/system_config.json`` can hold a number, bool, or object where
+    the key is expected. Returning that raw made ``/api/status`` report
+    ``has_openai_key`` from the truthiness of junk (``123`` reads as a
+    configured key) while the LLM path kept the env fallback. String
+    values pass through, including empty (which disables the API path).
+    """
+    return value if isinstance(value, str) else fallback
+
+
+def _read_existing_system_config(path):
+    """Existing system config as a dict; missing/corrupt/non-object is {}."""
+    try:
+        with open(path, "r") as f:
+            data = json.load(f)
+    except Exception:
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _system_config_update_payload(existing, openai_api_key, use_mock_vision, effective_camera_index):
+    """System-config payload that preserves keys this form does not own.
+
+    Every other hub writer loads the existing config dict and overwrites
+    only its own keys (see ``update_settings``/``add_item``), but this
+    save built a fresh three-key dict, so any other key an owner had
+    placed in ``config/system_config.json`` was silently deleted on
+    every settings save. The existing dict is not mutated.
+    """
+    payload = dict(existing) if isinstance(existing, dict) else {}
+    payload.update({
+        "OPENAI_API_KEY": openai_api_key,
+        "USE_MOCK_VISION": use_mock_vision,
+        "CAMERA_INDEX": effective_camera_index,
+    })
+    return payload
+
+
 class InteractionCreate(BaseModel):
     attributes: str
     response: str
@@ -250,7 +674,7 @@ async def log_interaction(interaction: InteractionCreate, db: AsyncSession = Dep
             attributes=interaction.attributes,
             response=interaction.response,
             sales_framework=interaction.sales_framework,
-            tts_latency_ms=interaction.tts_latency_ms
+            tts_latency_ms=_coerced_tts_latency_ms(interaction.tts_latency_ms)
         )
         db.add(db_interaction)
         await db.commit()
@@ -259,7 +683,7 @@ async def log_interaction(interaction: InteractionCreate, db: AsyncSession = Dep
         # Broadcast event to connected WebSocket dashboards
         event_data = {
             "id": db_interaction.id,
-            "timestamp": db_interaction.timestamp.strftime('%Y-%m-%d %H:%M'),
+            "timestamp": _interaction_timestamp_text(db_interaction.timestamp),
             "attributes": db_interaction.attributes,
             "response": db_interaction.response,
             "sales_framework": db_interaction.sales_framework,
@@ -296,7 +720,7 @@ async def read_root(request: Request, simulated_response: str = "", error_messag
         if inv_path:
             with open(inv_path, "r") as f:
                 inv = _ensure_config_dict(json.load(f), {})
-                store_name = inv.get("store_name", "")
+                store_name = _display_text(inv.get("store_name", ""), "")
                 items = _mutable_config_list(inv, "items")
                 promotions = _mutable_config_list(inv, "promotions")
     except Exception as e:
@@ -308,9 +732,9 @@ async def read_root(request: Request, simulated_response: str = "", error_messag
         if pm_path:
             with open(pm_path, "r") as f:
                 pm = _ensure_config_dict(json.load(f), {})
-                sales_framework = pm.get("sales_framework", "")
-                tactics_enforced = _mutable_config_list(pm, "tactics_enforced")
-                constraints = _mutable_config_list(pm, "constraints")
+                sales_framework = _display_text(pm.get("sales_framework", ""), "")
+                tactics_enforced = _display_text_list(pm.get("tactics_enforced", []))
+                constraints = _display_text_list(pm.get("constraints", []))
     except Exception as e:
         print(f"Error loading config: {e}")
         error_message = f"Failed to load configurations: {e}"
@@ -318,9 +742,19 @@ async def read_root(request: Request, simulated_response: str = "", error_messag
     openai_api_key = os.getenv("OPENAI_API_KEY", "")
     use_mock_vision = _use_mock_vision()
 
-    query = select(Interaction).order_by(Interaction.timestamp.desc()).limit(10)
-    result = await db.execute(query)
-    interactions = result.scalars().all()
+    # Interaction history, charts, and bandit stats all read the hub
+    # database. The config sections above already degrade to an error
+    # banner instead of failing the page, and the legacy dashboard
+    # (src/dashboard.py) guards its funnel queries the same way; these
+    # queries did not, so one database hiccup (locked/corrupt sirens.db,
+    # missing table on a fresh checkout) returned 500 for the whole
+    # dashboard, settings and promotions included. Degrade to empty
+    # history and surface the failure in the banner instead.
+    interactions = []
+    framework_labels = []
+    framework_totals = []
+    framework_leads = []
+    bandit_stats = {}
 
     # Generate Chart Data
     import datetime
@@ -329,30 +763,50 @@ async def read_root(request: Request, simulated_response: str = "", error_messag
     dates.reverse() # past to present
 
     chart_labels = [d.strftime("%Y-%m-%d") for d in dates]
-    chart_data = []
+    chart_data = [0 for _ in dates]
 
-    for d in dates:
-        count_query = select(func.count()).select_from(Interaction).where(func.date(Interaction.timestamp) == str(d))
-        count_result = await db.execute(count_query)
-        count = count_result.scalar()
-        chart_data.append(count)
+    try:
+        query = select(Interaction).order_by(Interaction.timestamp.desc()).limit(10)
+        result = await db.execute(query)
+        interactions = result.scalars().all()
 
-    # Generate Framework Effectiveness Data
-    framework_query = select(
-        Interaction.sales_framework,
-        func.count(Interaction.id).label("total"),
-        func.sum(func.cast(Interaction.is_lead, Integer)).label("leads")
-    ).group_by(Interaction.sales_framework)
+        chart_data = []
+        for d in dates:
+            count_query = select(func.count()).select_from(Interaction).where(func.date(Interaction.timestamp) == str(d))
+            count_result = await db.execute(count_query)
+            count = count_result.scalar()
+            chart_data.append(count)
 
-    framework_result = await db.execute(framework_query)
-    framework_metrics = framework_result.all()
+        # Generate Framework Effectiveness Data
+        framework_query = select(
+            Interaction.sales_framework,
+            func.count(Interaction.id).label("total"),
+            func.sum(func.cast(Interaction.is_lead, Integer)).label("leads")
+        ).group_by(Interaction.sales_framework)
 
-    framework_labels = [row.sales_framework for row in framework_metrics]
-    framework_totals = [row.total for row in framework_metrics]
-    framework_leads = [row.leads or 0 for row in framework_metrics] # sum returns None if empty
+        framework_result = await db.execute(framework_query)
+        framework_metrics = framework_result.all()
 
-    # Fetch real-time A/B Bandit statistics
-    bandit_stats = await bandit_engine.get_framework_performance(db)
+        framework_labels = [row.sales_framework for row in framework_metrics]
+        framework_totals = [row.total for row in framework_metrics]
+        framework_leads = [row.leads or 0 for row in framework_metrics] # sum returns None if empty
+
+        # Fetch real-time A/B Bandit statistics
+        bandit_stats = await bandit_engine.get_framework_performance(db)
+    except Exception as e:
+        print(f"Error loading interaction history: {e}")
+        try:
+            await db.rollback()
+        except Exception:
+            pass
+        interactions = []
+        chart_data = [0 for _ in dates]
+        framework_labels = []
+        framework_totals = []
+        framework_leads = []
+        bandit_stats = {}
+        history_error = f"Failed to load interaction history: {e}"
+        error_message = f"{error_message} {history_error}".strip() if error_message else history_error
 
     return templates.TemplateResponse(request=request, name="index.html", context={
         "chart_labels": chart_labels,
@@ -361,8 +815,8 @@ async def read_root(request: Request, simulated_response: str = "", error_messag
         "framework_totals": framework_totals,
         "framework_leads": framework_leads,
         "store_name": store_name,
-        "items": items,
-        "promotions": promotions,
+        "items": _display_items(items),
+        "promotions": _display_promotions(promotions),
         "sales_framework": sales_framework,
         "tactics_enforced": tactics_enforced,
         "constraints": constraints,
@@ -370,7 +824,7 @@ async def read_root(request: Request, simulated_response: str = "", error_messag
         "use_mock_vision": use_mock_vision,
         "camera_index": _camera_index(),
         "simulated_response": simulated_response,
-        "interactions": interactions,
+        "interactions": _display_interactions(interactions),
         "bandit_stats": bandit_stats,
         "bandit_config": {
             "epsilon": bandit_engine.epsilon,
@@ -379,7 +833,7 @@ async def read_root(request: Request, simulated_response: str = "", error_messag
             "default_method": bandit_engine.default_method,
             "contextual_weighting": bandit_engine.contextual_weighting
         },
-        "webhook_config": webhook_manager.config,
+        "webhook_config": _display_webhook_config(),
         "error_message": error_message
     })
 
@@ -387,41 +841,53 @@ from fastapi.responses import RedirectResponse
 
 @app.post("/update_system_config")
 async def update_system_config(request: Request, openai_api_key: str = Form(""), use_mock_vision: str = Form("True"), camera_index: Optional[str] = Form(None), db: AsyncSession = Depends(get_db), username: str = Depends(get_current_username)):
-    os.environ["OPENAI_API_KEY"] = openai_api_key
-    os.environ["USE_MOCK_VISION"] = use_mock_vision
     # The form's camera field was ignored and the save below rewrote
     # system_config.json with only two keys, so a configured
     # CAMERA_INDEX was silently dropped on every settings save.
-    effective_camera_index = _camera_index() if camera_index is None else str(camera_index)
-    os.environ["CAMERA_INDEX"] = effective_camera_index
+    # Normalize through the read-side validator: a blank, junk, or
+    # negative form value must not poison the env/file (read-back would
+    # then silently show 0); an unusable value preserves the current one.
+    effective_camera_index = _camera_index_text(camera_index) or _camera_index()
 
-    # Save system configs to a shared file so the Kiosk container can read them
+    # Save system configs to a shared file so the Kiosk container can read them.
+    # Serialize before opening the file and apply the env only after a
+    # successful write, so a failed save leaves both the file and the
+    # running process on the previous config instead of claiming the
+    # old values while dispatching on the new ones.
     try:
         sys_config_path = get_config_path("system_config.json")
-        sys_config = {
-            "OPENAI_API_KEY": openai_api_key,
-            "USE_MOCK_VISION": use_mock_vision,
-            "CAMERA_INDEX": effective_camera_index
-        }
+        sys_config = _system_config_update_payload(
+            _read_existing_system_config(sys_config_path),
+            openai_api_key,
+            use_mock_vision,
+            effective_camera_index,
+        )
+        payload = json.dumps(sys_config, indent=2)
         with open(sys_config_path, "w") as f:
-            json.dump(sys_config, f, indent=2)
+            f.write(payload)
     except Exception as e:
         print(f"Error saving system config: {e}")
         return await read_root(request, error_message=f"Error saving system config: {e}", db=db)
+
+    os.environ["OPENAI_API_KEY"] = openai_api_key
+    os.environ["USE_MOCK_VISION"] = use_mock_vision
+    os.environ["CAMERA_INDEX"] = effective_camera_index
 
     return RedirectResponse(url="/", status_code=status.HTTP_303_SEE_OTHER)
 
 @app.post("/update_settings")
 async def update_settings(request: Request, store_name: str = Form(...), sales_framework: str = Form(...), db: AsyncSession = Depends(get_db), username: str = Depends(get_current_username)):
     try:
+        # Load and serialize both configs before opening either file:
+        # the old order wrote inventory first, so a corrupt
+        # prompt_modifiers.json (or a failed second write) left the
+        # store name saved while the error page implied nothing was.
         inv_path = get_config_path("inventory.json")
         inv = {"store_name": store_name, "items": []}
         if os.path.exists(inv_path):
             with open(inv_path, "r") as f:
                 inv = _ensure_config_dict(json.load(f), inv)
         inv["store_name"] = store_name
-        with open(inv_path, "w") as f:
-            json.dump(inv, f, indent=2)
 
         pm_path = get_config_path("prompt_modifiers.json")
         pm = {"sales_framework": sales_framework, "tactics_enforced": [], "constraints": []}
@@ -429,8 +895,13 @@ async def update_settings(request: Request, store_name: str = Form(...), sales_f
             with open(pm_path, "r") as f:
                 pm = _ensure_config_dict(json.load(f), pm)
         pm["sales_framework"] = sales_framework
+
+        inv_payload = json.dumps(inv, indent=2)
+        pm_payload = json.dumps(pm, indent=2)
+        with open(inv_path, "w") as f:
+            f.write(inv_payload)
         with open(pm_path, "w") as f:
-            json.dump(pm, f, indent=2)
+            f.write(pm_payload)
 
     except Exception as e:
         print(f"Error saving settings: {e}")
@@ -449,7 +920,11 @@ async def delete_item(request: Request, product_name: str = Form(...), db: Async
             items = _mutable_config_list(inv, "items")
             inv["items"] = [
                 item for item in items
-                if not (isinstance(item, dict) and item.get("product_name") == product_name)
+                if not (
+                    isinstance(item, dict)
+                    and (_display_text(item.get("product_name"), "Unknown") or "Unknown")
+                    == product_name
+                )
             ]
 
             with open(inv_path, "w") as f:
@@ -558,7 +1033,9 @@ async def delete_tactic(request: Request, tactic: str = Form(...), db: AsyncSess
 
             if "tactics_enforced" in pm:
                 tactics = _mutable_config_list(pm, "tactics_enforced")
-                pm["tactics_enforced"] = [t for t in tactics if t != tactic]
+                pm["tactics_enforced"] = [
+                    t for t in tactics if not _matches_displayed_entry(t, tactic)
+                ]
 
             with open(pm_path, "w") as f:
                 json.dump(pm, f, indent=2)
@@ -578,8 +1055,11 @@ async def add_tactic(request: Request, tactic: str = Form(...), db: AsyncSession
                 pm = _ensure_config_dict(json.load(f), pm)
 
         tactics = _mutable_config_list(pm, "tactics_enforced")
-        if tactic.strip() not in tactics:
-            tactics.append(tactic.strip())
+        new_tactic = tactic.strip()
+        if new_tactic and not any(
+            _matches_displayed_entry(t, new_tactic) for t in tactics
+        ):
+            tactics.append(new_tactic)
 
         with open(pm_path, "w") as f:
             json.dump(pm, f, indent=2)
@@ -599,7 +1079,9 @@ async def delete_constraint(request: Request, constraint: str = Form(...), db: A
 
             if "constraints" in pm:
                 constraints = _mutable_config_list(pm, "constraints")
-                pm["constraints"] = [c for c in constraints if c != constraint]
+                pm["constraints"] = [
+                    c for c in constraints if not _matches_displayed_entry(c, constraint)
+                ]
 
             with open(pm_path, "w") as f:
                 json.dump(pm, f, indent=2)
@@ -619,8 +1101,11 @@ async def add_constraint(request: Request, constraint: str = Form(...), db: Asyn
                 pm = _ensure_config_dict(json.load(f), pm)
 
         constraints = _mutable_config_list(pm, "constraints")
-        if constraint.strip() not in constraints:
-            constraints.append(constraint.strip())
+        new_constraint = constraint.strip()
+        if new_constraint and not any(
+            _matches_displayed_entry(c, new_constraint) for c in constraints
+        ):
+            constraints.append(new_constraint)
 
         with open(pm_path, "w") as f:
             json.dump(pm, f, indent=2)
@@ -641,12 +1126,12 @@ async def mark_lead(request: Request, interaction_id: int, is_lead: bool = Form(
             if is_lead:
                 await webhook_manager.dispatch_event("LEAD_QUALIFIED", {
                     "id": interaction.id,
-                    "timestamp": interaction.timestamp.strftime('%Y-%m-%d %H:%M') if interaction.timestamp else "",
+                    "timestamp": _interaction_timestamp_text(interaction.timestamp),
                     "attributes": interaction.attributes,
                     "response": interaction.response,
                     "sales_framework": interaction.sales_framework,
                     "follow_up_notes": interaction.follow_up_notes,
-                    "feedback_score": interaction.feedback_score
+                    "feedback_score": _finite_stored_int(interaction.feedback_score)
                 })
     except Exception as e:
         print(f"Error marking lead: {e}")
@@ -671,10 +1156,11 @@ async def update_follow_up(request: Request, interaction_id: int, follow_up_note
 @app.post("/submit_feedback/{interaction_id}")
 async def submit_feedback(request: Request, interaction_id: int, feedback_score: int = Form(...), db: AsyncSession = Depends(get_db), username: str = Depends(get_current_username)):
     try:
+        score = _validated_feedback_score(feedback_score)
         result = await db.execute(select(Interaction).filter(Interaction.id == interaction_id))
         interaction = result.scalars().first()
         if interaction:
-            interaction.feedback_score = feedback_score
+            interaction.feedback_score = score
             await db.commit()
     except Exception as e:
         print(f"Error updating feedback score: {e}")
@@ -686,6 +1172,9 @@ async def submit_feedback(request: Request, interaction_id: int, feedback_score:
 @app.websocket("/ws/events")
 async def websocket_events_endpoint(websocket: WebSocket):
     """Real-time event stream for connected dashboard sessions."""
+    if not _websocket_authorized(websocket):
+        await websocket.close(code=4401)
+        return
     await ws_manager.connect(websocket)
     try:
         while True:
@@ -712,11 +1201,12 @@ async def simulate_detection(
     from src.llm_client import process_vlm_stream
 
     # Dynamically resolve framework and bandit performance metrics for simulation prompt synthesis
+    selection_mode = _framework_selection_mode(framework_selection)
     effective_framework = None
     bandit_insights = None
     try:
         framework_stats = await bandit_engine.get_framework_performance(db)
-        if framework_selection == "auto":
+        if selection_mode == "auto":
             from src.llm_client import derive_customer_persona
             sim_persona = derive_customer_persona({"attributes": [a.strip() for a in attributes.split(",")], "dwell_time_s": dwell_time_s})
             chosen_fw, _ = await bandit_engine.allocate_next_framework(
@@ -726,15 +1216,15 @@ async def simulate_detection(
                 persona=sim_persona.get("persona")
             )
             effective_framework = chosen_fw
-        elif framework_selection.strip():
-            effective_framework = framework_selection.strip()
+        elif selection_mode:
+            effective_framework = selection_mode
 
         fw_target = effective_framework or "Pattern Interrupt Cold-Open"
         bandit_insights = _bandit_insights_for_framework(framework_stats, fw_target)
     except Exception as e:
         print(f"Error extracting bandit performance metrics: {e}")
-        if framework_selection.strip() and framework_selection != "auto":
-            effective_framework = framework_selection.strip()
+        if selection_mode and selection_mode != "auto":
+            effective_framework = selection_mode
 
     attrs_list = [attr.strip() for attr in attributes.split(",")]
     mock_packet = {
@@ -771,7 +1261,7 @@ async def get_server_status(username: str = Depends(get_current_username)):
         try:
             with open(sys_config_path, "r") as f:
                 cfg = _ensure_config_dict(json.load(f), {})
-                openai_key = cfg.get("OPENAI_API_KEY", openai_key)
+                openai_key = _status_api_key(cfg.get("OPENAI_API_KEY", openai_key), openai_key)
         except Exception:
             pass
 
@@ -803,7 +1293,7 @@ async def get_server_status(username: str = Depends(get_current_username)):
         "version": version,
         "mock_vision": _mock_vision_enabled(use_mock_vision),
         "camera_index": str(camera_index),
-        "has_openai_key": bool(openai_key),
+        "has_openai_key": bool(openai_key.strip()) if isinstance(openai_key, str) else False,
         "inventory_item_count": item_count,
         "active_promotions_count": promotions_count
     }
@@ -942,6 +1432,45 @@ async def reset_ab_bandit_form(
     return RedirectResponse(url="/", status_code=status.HTTP_303_SEE_OTHER)
 
 
+def _finite_stored_int(value):
+    """Stored numeric cell as a finite int; malformed values count as 0.
+
+    SQLite type affinity can store a REAL (including NaN/Infinity from a
+    hand-edited ``sirens.db``) in the integer ``tts_latency_ms`` /
+    ``feedback_score`` columns. The dashboard already degrades those via
+    ``_display_number``, but the CSV export wrote ``value or 0`` verbatim,
+    so staff sums over the export hit ``nan``/``inf`` cells, and the lead
+    webhook payload carried the same non-finite value into strict JSON
+    serialization, which then failed closed and dropped the dispatch.
+    """
+    # Keep ints exact: routing a large int through float (via
+    # _display_number) rounds it, e.g. the SQLite max came back as
+    # max+1 in the CSV export. Only non-int values go through float.
+    if isinstance(value, bool) or value is None:
+        return 0
+    if isinstance(value, int):
+        return value
+    return int(_display_number(value, 0.0))
+
+
+def _csv_safe_cell(value):
+    """Text cell safe to open in a spreadsheet; formula triggers are quoted.
+
+    Interaction text is visitor/LLM-controlled, and ``csv.writer`` only
+    quotes delimiters: a cell starting with ``=``, ``+``, ``-``, ``@``,
+    ``|`` or ``%`` (after leading whitespace, which spreadsheets trim)
+    is evaluated as a formula/DDE command when staff open the export.
+    Prefixing such a cell with a single quote keeps it literal text.
+    Non-text values (ids, numbers, bools) pass through unchanged.
+    """
+    if not isinstance(value, str):
+        return value
+    stripped = value.lstrip(" \t\r\n")
+    if stripped[:1] in ("=", "+", "-", "@", "|", "%"):
+        return "'" + value
+    return value
+
+
 @app.get("/api/leads/export")
 async def export_leads_csv(all: bool = False, db: AsyncSession = Depends(get_db), username: str = Depends(get_current_username)):
     """Exports CRM interactions as a downloadable CSV. Defaults to qualified leads only."""
@@ -970,14 +1499,14 @@ async def export_leads_csv(all: bool = False, db: AsyncSession = Depends(get_db)
     for item in interactions:
         writer.writerow([
             item.id,
-            item.timestamp.isoformat() if item.timestamp else "",
-            item.attributes or "",
-            item.response or "",
-            item.sales_framework or "",
+            _csv_safe_cell(_interaction_timestamp_iso(item.timestamp)),
+            _csv_safe_cell(item.attributes or ""),
+            _csv_safe_cell(item.response or ""),
+            _csv_safe_cell(item.sales_framework or ""),
             item.is_lead,
-            item.follow_up_notes or "",
-            item.tts_latency_ms or 0,
-            item.feedback_score or 0
+            _csv_safe_cell(item.follow_up_notes or ""),
+            _finite_stored_int(item.tts_latency_ms),
+            _finite_stored_int(item.feedback_score)
         ])
 
     csv_data = output.getvalue()
@@ -1011,8 +1540,11 @@ async def get_analytics_summary(db: AsyncSession = Depends(get_db), username: st
         "total_interactions": total_interactions,
         "total_leads": total_leads,
         "conversion_rate_percent": conversion_rate,
-        "avg_tts_latency_ms": round(float(avg_latency), 1),
-        "avg_feedback_score": round(float(avg_feedback), 2)
+        # SQLite type affinity can store a non-finite REAL in an integer
+        # column of a hand-edited sirens.db, so AVG can return inf/nan;
+        # float() passed that through and JSON rendered bare Infinity/NaN.
+        "avg_tts_latency_ms": round(max(0.0, _display_number(avg_latency, 0.0)), 1),
+        "avg_feedback_score": round(_display_number(avg_feedback, 0.0), 2)
     }
 
 
@@ -1027,13 +1559,13 @@ class WebhookConfigUpdate(BaseModel):
 @app.get("/api/webhooks/config")
 async def get_webhook_config(username: str = Depends(get_current_username)):
     """Returns the current outbound webhook configuration."""
-    return {"status": "success", "config": webhook_manager.config}
+    return {"status": "success", "config": _display_webhook_config()}
 
 
 @app.post("/api/webhooks/config")
 async def update_webhook_config(config_in: WebhookConfigUpdate, username: str = Depends(get_current_username)):
     """Updates outbound webhook settings and persists them to config/webhooks.json."""
-    webhook_manager.save_config({
+    saved = webhook_manager.save_config({
         "enabled": config_in.enabled,
         "url": config_in.url,
         "secret": config_in.secret or "",
@@ -1042,13 +1574,15 @@ async def update_webhook_config(config_in: WebhookConfigUpdate, username: str = 
         # manager normalizes non-finite/negative timeouts to 5.0 on save.
         "timeout_seconds": config_in.timeout_seconds if config_in.timeout_seconds is not None else 5.0
     })
-    return {"status": "success", "config": webhook_manager.config}
+    if not saved:
+        raise HTTPException(status_code=500, detail="Failed to save webhook configuration.")
+    return {"status": "success", "config": _display_webhook_config()}
 
 
 @app.post("/api/webhooks/test")
 async def test_webhook_dispatch(username: str = Depends(get_current_username)):
     """Dispatches a test mock payload to the configured webhook endpoint."""
-    if not webhook_manager.config.get("url"):
+    if not webhook_manager._configured_url():
         raise HTTPException(status_code=400, detail="Webhook URL is not configured.")
 
     test_payload = {
@@ -1086,13 +1620,19 @@ async def update_webhooks_form(
         if event_lead_qualified:
             events.append("LEAD_QUALIFIED")
 
-        webhook_manager.save_config({
+        saved = webhook_manager.save_config({
             "enabled": enabled is not None,
             "url": url.strip(),
             "secret": secret.strip(),
             "events": events,
             "timeout_seconds": float(timeout_seconds)
         })
+        if not saved:
+            return await read_root(
+                request,
+                error_message="Error updating webhooks: failed to save webhook configuration.",
+                db=db,
+            )
     except Exception as e:
         print(f"Error updating webhook configuration: {e}")
         return await read_root(request, error_message=f"Error updating webhooks: {e}", db=db)
@@ -1103,10 +1643,15 @@ async def update_webhooks_form(
 @app.post("/api/server/shutdown")
 async def shutdown_server(username: str = Depends(get_current_username)):
     """Gracefully terminates the Hub server process."""
+    # Capture os.kill/os.getpid now, while the caller (and tests patching
+    # os.kill) is still in scope: resolving them inside the delayed thread
+    # would escape any patch and SIGTERM the host/test process for real.
+    _kill, _pid, _sig = os.kill, os.getpid(), signal.SIGTERM
+
     def _delayed_exit():
         import time
         time.sleep(0.5)
-        os.kill(os.getpid(), signal.SIGTERM)
+        _kill(_pid, _sig)
 
     import threading
     threading.Thread(target=_delayed_exit, daemon=True).start()

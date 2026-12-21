@@ -4,3 +4,9 @@ yolov8n.pt
 yolov11n.pt
 dump.rdb
 analytics.db
+.venv/
+.pytest_cache/
+sirens.db
+sirens.db-shm
+sirens.db-wal
+config/system_config.json

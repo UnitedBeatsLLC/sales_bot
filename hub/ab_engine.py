@@ -54,6 +54,25 @@ def _clamped_param(value, low, high, default):
     return max(low, min(high, result))
 
 
+def _manual_prior(priors, framework, key):
+    """Manual prior value as a non-negative float; malformed uses 0.0.
+
+    ``manual_priors`` is the engine's in-memory override store, so a
+    caller can leave a non-dict entry or a string/bool/non-finite/
+    negative number where ``get_framework_performance`` expected a
+    number. Adding that raw value raised out of the stats build (or
+    produced a non-positive Beta prior), turning every dashboard,
+    allocation, and simulation read into a 500. Junk counts as no
+    prior, mirroring ``_safe_float``.
+    """
+    if not isinstance(priors, dict):
+        return 0.0
+    entry = priors.get(framework)
+    if not isinstance(entry, dict):
+        return 0.0
+    return max(0.0, _safe_float(entry.get(key, 0.0), default=0.0))
+
+
 def _safe_trials(value):
     """Trial count as a non-negative int; malformed values count as 0."""
     if isinstance(value, bool) or value is None:
@@ -154,13 +173,21 @@ class MultiArmedBanditEngine:
                 "conversion_rate": 0.0,
                 "ci_lower": 0.0,
                 "ci_upper": 0.0,
-                "alpha": 1.0 + self.manual_priors.get(fw, {}).get("alpha", 0.0),
-                "beta": 1.0 + self.manual_priors.get(fw, {}).get("beta", 0.0)
+                "alpha": 1.0 + _manual_prior(self.manual_priors, fw, "alpha"),
+                "beta": 1.0 + _manual_prior(self.manual_priors, fw, "beta")
             }
 
         for row in rows:
             fw_name = row.sales_framework
             if not fw_name or fw_name == "Unknown":
+                continue
+            # Only configured arms may enter selection: the defaults plus
+            # any framework an operator configured via manual_priors.
+            # Arbitrary names stored on interactions are visitor/LLM
+            # controlled text; admitting them as arms let a single logged
+            # row (e.g. a CSV-formula probe) become a selectable framework
+            # and leak into LLM prompts via allocation.
+            if fw_name not in self.default_frameworks and fw_name not in self.manual_priors:
                 continue
 
             total = int(row.total_interactions or 0)
@@ -182,8 +209,8 @@ class MultiArmedBanditEngine:
             ci_lower = max(0.0, round((conversion_rate / 100.0 - ci_margin) * 100.0, 1))
             ci_upper = min(100.0, round((conversion_rate / 100.0 + ci_margin) * 100.0, 1))
 
-            base_prior_alpha = self.manual_priors.get(fw_name, {}).get("alpha", 0.0)
-            base_prior_beta = self.manual_priors.get(fw_name, {}).get("beta", 0.0)
+            base_prior_alpha = _manual_prior(self.manual_priors, fw_name, "alpha")
+            base_prior_beta = _manual_prior(self.manual_priors, fw_name, "beta")
 
             stats[fw_name] = {
                 "trials": total,

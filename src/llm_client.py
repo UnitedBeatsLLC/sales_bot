@@ -82,6 +82,55 @@ def _promo_discount_percent(promo: Any) -> float:
     return min(100.0, max(0.0, _safe_float(promo.get("discount_percent"), default=0.0)))
 
 
+def _promo_threshold(value: Any) -> str:
+    """Promo threshold as lowercase text; only a string may set the gate.
+
+    Promotions come from the hand-editable ``config/inventory.json``, so
+    a dwell-time threshold can be a list or dict where ``match_promotions``
+    expects text like ``"30s"``. The old ``str(value).lower()`` searched
+    the container's repr for digits, so ``["0s"]`` gated on 0 seconds and
+    ``{"seconds": 999}`` gated on 999 instead of the missing-threshold
+    default (2.0s). Non-strings mean no usable threshold, mirroring the
+    string-only coercion in ``_packet_proximity``.
+    """
+    return value.strip().lower() if isinstance(value, str) else ""
+
+
+def _prompt_json_safe(value: Any) -> Any:
+    """JSON-safe copy for prompt dumps; non-finite floats become 0.0.
+
+    ``construct_system_prompt`` dumped the inventory items and
+    promotions verbatim, so a hand-edited ``config/inventory.json``
+    holding bare ``NaN``/``Infinity`` (which Python's ``json`` accepts
+    on load) rendered ``NaN`` prices and discounts into the system
+    prompt even though the multimodal and spoken paths already degrade
+    those values. The stored inventory is not mutated.
+    """
+    if isinstance(value, float):
+        return value if math.isfinite(value) else 0.0
+    if isinstance(value, dict):
+        return {key: _prompt_json_safe(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_prompt_json_safe(item) for item in value]
+    return value
+
+
+def _promotions_for_prompt(promotions: Any) -> Any:
+    """Promotions for the prompt dump, with discounts on the percent scale.
+
+    Mirrors ``_promo_discount_percent``: a malformed or over-range
+    discount in the raw dump would otherwise tell the LLM to announce
+    ``nan%`` or ``250.0%`` off, while every rendered path clamps it.
+    """
+    safe = _prompt_json_safe(promotions)
+    if not isinstance(safe, list):
+        return safe
+    for promo in safe:
+        if isinstance(promo, dict) and "discount_percent" in promo:
+            promo["discount_percent"] = _promo_discount_percent(promo)
+    return safe
+
+
 def _packet_temperature(value: Any) -> float:
     """Sampling temperature in [0.0, 2.0]; malformed values use 0.8.
 
@@ -104,6 +153,22 @@ def _prompt_override(value: Any) -> str:
     ``format_multimodal_user_content``: non-strings mean no override.
     """
     return value.strip() if isinstance(value, str) else ""
+
+
+def _prompt_text(value: Any, default: str = "") -> str:
+    """Prompt text as a string; only a non-empty string counts.
+
+    Config files and detection packets arrive as decoded JSON, so a
+    producer can send a dict, list, number, or bool where the prompt
+    builder expects framework/store/guidance text. The old f-string
+    interpolation stringified those containers, so a malformed value
+    silently rendered its repr (e.g. ``"{'role': 'x'}"``) as the sales
+    framework or store name in the system prompt. Mirrors the
+    string-only coercion in ``_prompt_override``/``_packet_proximity``:
+    non-strings and blanks mean no usable text, so the caller's
+    fallback applies. Valid strings keep their text (stripped).
+    """
+    return value.strip() if isinstance(value, str) and value.strip() else default
 
 
 def _parse_tts_latency_ms(raw: Any) -> int:
@@ -130,6 +195,31 @@ def _parse_tts_latency_ms(raw: Any) -> int:
         return max(0, int(float(raw)))
     except (TypeError, ValueError, OverflowError):
         return 0
+
+
+async def _release_pubsub(pubsub) -> None:
+    """Unsubscribe and close a pub/sub, ignoring release failures.
+
+    ``log_to_hub`` creates one pub/sub per interaction to wait for the
+    TTS latency metric. It only unsubscribed, which does not return
+    the pub/sub's pooled connection, so a long-running kiosk leaked
+    one Redis connection per pitch until the pool or Redis client
+    limit was reached. Release must never raise: a Redis hiccup while
+    closing must not drop the hub log that follows (the old bare
+    ``unsubscribe()`` in a ``finally`` did exactly that), and test
+    fakes or older clients without ``aclose`` must still be usable.
+    Cancellation is not swallowed (it is not an ``Exception``).
+    """
+    for method_name in ("unsubscribe", "aclose"):
+        method = getattr(pubsub, method_name, None)
+        if method is None:
+            continue
+        try:
+            result = method()
+            if hasattr(result, "__await__"):
+                await result
+        except Exception:
+            pass
 
 
 async def load_configs() -> Tuple[Dict[str, Any], Dict[str, Any]]:
@@ -182,7 +272,7 @@ def match_promotions(promotions: List[Dict[str, Any]], customer_packet: Dict[str
         if not isinstance(promo, dict):
             continue
         trigger_type = promo.get("trigger_type", "all_items")
-        threshold = str(promo.get("threshold", "")).lower()
+        threshold = _promo_threshold(promo.get("threshold", ""))
 
         if trigger_type == "all_items":
             matched.append(promo)
@@ -216,12 +306,17 @@ def construct_system_prompt(
         prompt_modifiers = {}
     if not isinstance(bandit_insights, dict):
         bandit_insights = None
-    framework = prompt_modifiers.get("sales_framework", "Pattern Interrupt Cold-Open")
-    if bandit_insights and "recommended_framework" in bandit_insights:
-        framework = bandit_insights["recommended_framework"]
+    framework = _prompt_text(
+        prompt_modifiers.get("sales_framework"), "Pattern Interrupt Cold-Open"
+    )
+    if bandit_insights:
+        recommended = _prompt_text(bandit_insights.get("recommended_framework"), "")
+        if recommended:
+            framework = recommended
 
+    store_name = _prompt_text(inventory.get("store_name"), "Store")
     system_prompt = (
-        f"You are an elite, highly charismatic retail sales professional operating in {inventory.get('store_name', 'Store')}.\n"
+        f"You are an elite, highly charismatic retail sales professional operating in {store_name}.\n"
         f"Primary Framework: {framework}\n"
     )
 
@@ -230,16 +325,20 @@ def construct_system_prompt(
         if "win_rate" in bandit_insights:
             win_rate = _safe_float(bandit_insights["win_rate"], default=0.0)
             system_prompt += f"- Top Performing Strategy Win Rate: {win_rate:.1f}%\n"
-        if "guidance" in bandit_insights:
-            system_prompt += f"- Execution Directive: {bandit_insights['guidance']}\n"
-        if "confidence_interval" in bandit_insights:
-            system_prompt += f"- Conversion 95% Confidence: {bandit_insights['confidence_interval']}\n"
+        guidance = _prompt_text(bandit_insights.get("guidance"), "")
+        if guidance:
+            system_prompt += f"- Execution Directive: {guidance}\n"
+        confidence_interval = _prompt_text(
+            bandit_insights.get("confidence_interval"), ""
+        )
+        if confidence_interval:
+            system_prompt += f"- Conversion 95% Confidence: {confidence_interval}\n"
 
-    system_prompt += f"Inventory Available:\n{json.dumps(inventory.get('items', []), indent=2)}\n"
+    system_prompt += f"Inventory Available:\n{json.dumps(_prompt_json_safe(inventory.get('items', [])), indent=2)}\n"
 
     promotions = inventory.get("promotions", [])
     if promotions:
-        system_prompt += f"Active Promotional Rules & Dynamic Discounts:\n{json.dumps(promotions, indent=2)}\n"
+        system_prompt += f"Active Promotional Rules & Dynamic Discounts:\n{json.dumps(_promotions_for_prompt(promotions), indent=2)}\n"
 
     system_prompt += "Tactics to enforce:\n"
     for tactic in _prompt_list(prompt_modifiers.get("tactics_enforced", [])):
@@ -327,6 +426,22 @@ def derive_customer_persona(customer_packet: Dict[str, Any]) -> Dict[str, str]:
         }
 
 
+def _packet_proximity(value: Any) -> str:
+    """Proximity as lowercase text; only a string may classify proximity.
+
+    Detection packets arrive as decoded JSON, so a producer can send a
+    list, dict, number, bool, or None where vision sends text. The old
+    ``str(value).lower()`` stringified those containers, so a repr
+    containing "close"/"mid" (e.g. ``["close"]``) triggered the close
+    branches and false scarcity claims, and the repr leaked into the
+    directive text. Mirrors the string-only coercion for ``proximity``
+    in ``format_multimodal_user_content``: non-strings mean no proximity
+    signal, so classification falls back to the numeric distance. A
+    missing key keeps the caller's "mid-range" default.
+    """
+    return value.strip().lower() if isinstance(value, str) else ""
+
+
 def derive_scarcity_and_urgency(customer_packet: Dict[str, Any]) -> Tuple[str, str]:
     """
     Derives real-time scarcity and urgency modifiers from dwell time and spatial proximity data.
@@ -337,7 +452,7 @@ def derive_scarcity_and_urgency(customer_packet: Dict[str, Any]) -> Tuple[str, s
     if not isinstance(customer_packet, dict):
         customer_packet = {}
     dwell_time = _safe_float(customer_packet.get("dwell_time_s", 0.0))
-    proximity = str(customer_packet.get("proximity", "mid-range")).lower()
+    proximity = _packet_proximity(customer_packet.get("proximity", "mid-range"))
     distance_m = _safe_float(customer_packet.get("distance_m", 1.8), default=1.8)
 
     # Proximity classification
@@ -417,14 +532,17 @@ def format_multimodal_user_content(
         else []
     )
     if valid_promos:
-        promo_descriptions = [f"{p.get('rule_name')}: {_promo_discount_percent(p)}% off ({p.get('description', '')})" for p in valid_promos]
+        promo_descriptions = [f"{_prompt_text(p.get('rule_name'), '')}: {_promo_discount_percent(p)}% off ({_prompt_text(p.get('description'), '')})" for p in valid_promos]
         prompt_text += f"Matched Dynamic Promotional Triggers for Customer Context:\n- " + "\n- ".join(promo_descriptions) + "\n"
         prompt_text += "Autonomously weave the matched promotional discount and scarcity incentive into your opening pitch.\n"
 
     bandit_insights = customer_packet.get("bandit_insights")
     if bandit_insights and isinstance(bandit_insights, dict):
-        if "recommended_framework" in bandit_insights:
-            prompt_text += f"Active Bandit Framework: {bandit_insights['recommended_framework']}\n"
+        active_framework = _prompt_text(
+            bandit_insights.get("recommended_framework"), ""
+        )
+        if active_framework:
+            prompt_text += f"Active Bandit Framework: {active_framework}\n"
 
     prompt_text += "Engage them immediately with a charismatic, observational pattern interrupt incorporating the scarcity directive."
 
@@ -502,7 +620,7 @@ async def generate_sales_response(sys_prompt: str, customer_packet: Dict[str, An
     promo_hook = ""
     if matched_promos:
         top_promo = matched_promos[0]
-        promo_hook = f" Plus, your visit qualifies for our {top_promo.get('rule_name')} offering {_promo_discount_percent(top_promo)}% off today!"
+        promo_hook = f" Plus, your visit qualifies for our {_prompt_text(top_promo.get('rule_name'), '')} offering {_promo_discount_percent(top_promo)}% off today!"
 
     if persona_data["persona"] == "Athletic / Commuter":
         pitch = "Hey there, love the athletic look—if you're out tracking steps today, you need to check out our newest ultralight SonicStride runners."
@@ -543,6 +661,29 @@ def chunk_text_stream(full_text: str) -> List[str]:
     return chunks
 
 
+async def _publish_audio_chunk(redis_client, chunk) -> bool:
+    """Publish one audio chunk; True only when Redis accepted it.
+
+    The streaming loop published with a bare ``await
+    redis_client.publish``, so a transient Redis failure raised out of
+    ``process_vlm_stream``: the remaining chunks were lost, the pitch
+    returned as empty, and the hub interaction log (created after the
+    loop) never ran. A failed chunk is logged and reported as False so
+    the caller skips that chunk, still returns the pitch, and still logs
+    the interaction, mirroring ``src/vision.py`` ``_publish_detection``.
+    Cancellation still propagates.
+    """
+    channel = "AUDIO_CHUNK_READY"
+    try:
+        await redis_client.publish(channel, chunk)
+    except asyncio.CancelledError:
+        raise
+    except Exception as exc:
+        print(f"VLM stream: audio chunk publish failed ({exc}); skipping chunk.")
+        return False
+    return True
+
+
 async def process_vlm_stream(data: str, redis_client=None) -> str:
     """
     Asynchronous VLM stream processor: parses customer detection payload,
@@ -578,7 +719,7 @@ async def process_vlm_stream(data: str, redis_client=None) -> str:
         for chunk in chunks:
             await asyncio.sleep(0.01) # Simulate token streaming cadence
             if redis_client:
-                await redis_client.publish("AUDIO_CHUNK_READY", chunk)
+                await _publish_audio_chunk(redis_client, chunk)
 
         # Background interaction logging to central Hub
         async def log_to_hub():
@@ -598,7 +739,7 @@ async def process_vlm_stream(data: str, redis_client=None) -> str:
                     except TimeoutError:
                         pass
                     finally:
-                        await pubsub.unsubscribe()
+                        await _release_pubsub(pubsub)
 
                 attributes_str = ", ".join(_packet_attributes(packet))
                 auth_str = f"{os.getenv('ADMIN_USER', 'admin')}:{os.getenv('ADMIN_PASS', 'password')}"
@@ -612,7 +753,15 @@ async def process_vlm_stream(data: str, redis_client=None) -> str:
                         json={
                             "attributes": attributes_str,
                             "response": simulated_response,
-                            "sales_framework": prompt_modifiers.get("sales_framework", "Unknown"),
+                            # Only text may name the framework in the hub
+                            # log: a hand-edited config can hold a dict,
+                            # list, number, or null here, and the hub's
+                            # InteractionCreate (str field) rejects those
+                            # with 422, silently dropping the whole log.
+                            # Mirrors construct_system_prompt's coercion.
+                            "sales_framework": _prompt_text(
+                                prompt_modifiers.get("sales_framework"), "Unknown"
+                            ),
                             "tts_latency_ms": latency_ms
                         }
                     )
@@ -644,6 +793,21 @@ def _decode_detection_payload(raw):
         return None
 
 
+def _default_redis_url():
+    """Redis URL for the LLM listener: REDIS_URL, else REDIS_HOST.
+
+    Every sibling service builds its client from ``REDIS_HOST``
+    (``src/analytics.py``, ``src/audio_input.py``, ``src/audio_output.py``,
+    ``src/pos_client.py``), and ``src/main.py`` builds the vision loop's
+    URL the same way, but this listener used only ``REDIS_URL`` with a
+    localhost default. In the Docker edge node ``REDIS_HOST=redis`` is
+    set and ``REDIS_URL`` is not (``docker-compose.yml``), so the LLM
+    agent alone tried localhost, never connected, and died while vision
+    and audio kept running. ``REDIS_URL`` still wins when set.
+    """
+    return os.getenv("REDIS_URL") or f"redis://{os.getenv('REDIS_HOST', 'localhost')}:6379"
+
+
 async def handle_events(redis_client=None):
     """Listen for customer detections and stream a pitch for each one.
 
@@ -651,9 +815,8 @@ async def handle_events(redis_client=None):
     still ends the loop. A caller-supplied client stays caller-owned.
     """
     own_client = redis_client is None
-    client = redis_client or redis.from_url(
-        os.getenv("REDIS_URL", "redis://localhost:6379")
-    )
+    client = redis_client or redis.from_url(_default_redis_url())
+    pubsub = None
     try:
         pubsub = client.pubsub()
         await pubsub.psubscribe(*DETECTION_CHANNEL_PATTERNS)
@@ -674,5 +837,11 @@ async def handle_events(redis_client=None):
     except asyncio.CancelledError:
         print("LLM agent: cancelled event listener.")
     finally:
+        # Release the subscription even when the client is caller-owned:
+        # only closing an owned client dropped it, so a reused client
+        # kept receiving detections after this listener had stopped.
+        # _release_pubsub never raises, so shutdown cannot fail here.
+        if pubsub is not None:
+            await _release_pubsub(pubsub)
         if own_client:
             await client.aclose()

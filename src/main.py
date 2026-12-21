@@ -15,6 +15,30 @@ from src.pos_client import mock_pos_system
 import argparse
 
 
+async def run_services(services):
+    """Run node services together without letting one take down the rest.
+
+    A bare ``asyncio.gather`` propagates the first service exception out
+    of ``main()``, whose shutdown path then cancels every sibling: a
+    dashboard bind failure (port 8000 already held by the hub) killed
+    vision, LLM, and audio for the whole node. Gathering with
+    ``return_exceptions=True`` keeps the surviving services running,
+    logs each failure, and returns only the failures. This is not
+    supervision: a failed service stays down until the process restarts,
+    it just no longer kills its peers. Cancelling the orchestrator
+    itself still propagates.
+    """
+    results = await asyncio.gather(*services, return_exceptions=True)
+    failures = []
+    for result in results:
+        if isinstance(result, asyncio.CancelledError):
+            continue
+        if isinstance(result, Exception):
+            logger.error(f"Orchestrator: a node service exited with an error: {result}")
+            failures.append(result)
+    return failures
+
+
 async def main():
     parser = argparse.ArgumentParser(description="Project Sirens Orchestrator")
     parser.add_argument(
@@ -54,7 +78,7 @@ async def main():
         tasks.extend([process_analytics(), serve_dashboard(), mock_pos_system()])
 
     try:
-        await asyncio.gather(*tasks)
+        await run_services(tasks)
     except asyncio.CancelledError:
         logger.info("Main orchestrator tasks cancelled.")
 

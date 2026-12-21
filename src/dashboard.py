@@ -1,4 +1,6 @@
 import html
+from contextlib import closing
+
 from src.logger import get_logger
 
 logger = get_logger(__name__)
@@ -121,28 +123,28 @@ def _fetch_inventory():
 
 @app.get("/", response_class=HTMLResponse)
 async def read_dashboard():
-    # Fetch Analytics
+    # Fetch Analytics. Close on every path: a missing funnel table (fresh
+    # checkout, analytics not yet started) used to raise before conn.close()
+    # and leak the connection on every dashboard request.
     try:
-        conn = sqlite3.connect(DB_FILE)
-        cursor = conn.cursor()
+        with closing(sqlite3.connect(DB_FILE)) as conn:
+            cursor = conn.cursor()
 
-        # Overall funnel stats
-        cursor.execute("SELECT status, COUNT(*) FROM funnel GROUP BY status")
-        funnel_data = dict(cursor.fetchall())
+            # Overall funnel stats
+            cursor.execute("SELECT status, COUNT(*) FROM funnel GROUP BY status")
+            funnel_data = dict(cursor.fetchall())
 
-        # Strategy A/B testing stats
-        cursor.execute(
-            "SELECT strategy, COUNT(*) FROM funnel WHERE status='CONVERTED' GROUP BY strategy"
-        )
-        strategy_data = dict(cursor.fetchall())
+            # Strategy A/B testing stats
+            cursor.execute(
+                "SELECT strategy, COUNT(*) FROM funnel WHERE status='CONVERTED' GROUP BY strategy"
+            )
+            strategy_data = dict(cursor.fetchall())
 
-        # Node performance stats
-        cursor.execute(
-            "SELECT node_id, COUNT(*) FROM funnel WHERE status='CONVERTED' GROUP BY node_id"
-        )
-        node_data = dict(cursor.fetchall())
-
-        conn.close()
+            # Node performance stats
+            cursor.execute(
+                "SELECT node_id, COUNT(*) FROM funnel WHERE status='CONVERTED' GROUP BY node_id"
+            )
+            node_data = dict(cursor.fetchall())
     except Exception as e:
         funnel_data = {"Error": 1}
         strategy_data = {"Error": 1}
@@ -305,6 +307,36 @@ async def get_inventory():
     return _read_static_inventory()
 
 
+def _inventory_update_payload(inventory, existing):
+    """Update payload that preserves unrelated keys from the existing file.
+
+    The hub and LLM read ``promotions`` (and any other owner keys) from
+    the same ``config/inventory.json``. Writing only the model's
+    ``store_name``/``items`` silently deleted those keys on every legacy
+    dashboard save, disabling promotional matching until they were
+    re-entered in the hub. Mirrors the hub writers, which load the
+    existing dict and overwrite only the keys they own.
+    """
+    payload = dict(existing) if isinstance(existing, dict) else {}
+    items = []
+    for item in inventory.items:
+        dump = item.model_dump() if hasattr(item, "model_dump") else item.dict()
+        items.append(dump)
+    payload["store_name"] = inventory.store_name
+    payload["items"] = items
+    return payload
+
+
+def _read_existing_inventory_config():
+    """Existing inventory file as a dict; missing/corrupt/non-object is {}."""
+    try:
+        with open(INVENTORY_FILE, "r") as f:
+            data = json.load(f)
+    except Exception:
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
 @app.post("/api/inventory")
 async def update_inventory(inventory: InventoryUpdate):
     # Reject non-finite/negative prices before writing: json.dump would
@@ -318,8 +350,11 @@ async def update_inventory(inventory: InventoryUpdate):
                 detail=f"price_usd for {item.product_name!r} must be a finite, non-negative number.",
             )
     try:
+        payload = _inventory_update_payload(
+            inventory, _read_existing_inventory_config()
+        )
         with open(INVENTORY_FILE, "w") as f:
-            json.dump(inventory.dict(), f, indent=2)
+            json.dump(payload, f, indent=2)
         return {"status": "success", "message": "Inventory updated successfully"}
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))

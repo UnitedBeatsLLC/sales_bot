@@ -178,7 +178,37 @@ def _detection_pairs(results) -> List[Tuple[Any, Any]]:
     return list(zip(box_list, id_list))
 
 
-def _encode_frame_b64(frame) -> Optional[str]:
+def _frame_height(frame, default: int = 480) -> int:
+    """Frame height for proximity, or default when the frame is malformed.
+
+    The real-camera loop read ``frame.shape[:2]`` directly; a capture
+    that returns a truthy success flag with a frame lacking a usable
+    shape (driver glitch, malformed fake) raised out of
+    ``start_vision_loop`` and ended person tracking for the node.
+    """
+    try:
+        height = int(frame.shape[0])
+    except Exception as exc:
+        logger.info(f"Vision: malformed frame shape ({exc}); using default height.")
+        return default
+    return height if height > 0 else default
+
+
+def _crop_frame(frame, x1: int, y1: int, x2: int, y2: int):
+    """Frame crop for attribute extraction, or None when it cannot be cut.
+
+    Slicing a malformed frame (wrong dimensionality, non-indexable)
+    raised out of the vision loop; ``extract_visual_attributes(None)``
+    already degrades to the default attributes for that detection.
+    """
+    try:
+        return frame[y1:y2, x1:x2]
+    except Exception as exc:
+        logger.info(f"Vision: malformed frame crop ({exc}); using default attributes.")
+        return None
+
+
+def _encode_frame_b64(frame) -> str | None:
     """Base64 JPEG for a frame, or None when encoding fails.
 
     A single unencodable frame must skip that detection, not raise out
@@ -199,6 +229,28 @@ def _encode_frame_b64(frame) -> Optional[str]:
     except Exception as exc:
         logger.info(f"Vision: frame base64 failed ({exc}); skipping detection.")
         return None
+
+
+async def _publish_detection(redis_client, packet) -> bool:
+    """Publish one detection packet; True only when Redis accepted it.
+
+    Both vision loops published with a bare ``await r.publish``, so a
+    transient Redis failure raised out of ``start_vision_loop`` and
+    ended person tracking for the node (the orchestrator logs the
+    failure but does not restart the service). A failed publish is
+    logged and reported as False so the caller leaves the target
+    untriggered and retries on the next frame/iteration, mirroring
+    the per-message guards in analytics/audio/LLM. Cancellation
+    still propagates.
+    """
+    try:
+        await redis_client.publish("CUSTOMER_DETECTED", json.dumps(packet))
+    except asyncio.CancelledError:
+        raise
+    except Exception as exc:
+        logger.info(f"Vision: detection publish failed ({exc}); will retry.")
+        return False
+    return True
 
 
 def _mock_vision_enabled(value) -> bool:
@@ -259,10 +311,13 @@ def extract_visual_attributes(crop_img: np.ndarray) -> List[str]:
     Analyzes cropped target frame to extract dominant color heuristics and apparel traits
     without violating privacy directives.
     """
-    if crop_img is None or crop_img.size == 0:
-        return ["casual attire", "customer"]
-
     try:
+        # The size check itself can raise on a malformed crop (no
+        # ``.size``, a raising property, a non-scalar size); it must be
+        # inside the guard or it escapes and kills the vision loop.
+        if crop_img is None or crop_img.size == 0:
+            return ["casual attire", "customer"]
+
         # Resize crop for rapid analysis
         small = cv2.resize(crop_img, (64, 64))
         hsv = cv2.cvtColor(small, cv2.COLOR_BGR2HSV)
@@ -372,8 +427,8 @@ async def start_vision_loop(redis_url: str):
                     }
 
                     print(f"Vision: Target locked (ID {obj_id}, dist={dist}m). Publishing CUSTOMER_DETECTED to Redis.")
-                    await r.publish("CUSTOMER_DETECTED", json.dumps(metadata_packet))
-                    tracked_objects[obj_id]["triggered"] = True
+                    if await _publish_detection(r, metadata_packet):
+                        tracked_objects[obj_id]["triggered"] = True
     else:
         # Real hardware vision loop using cv2.VideoCapture
         cap = cv2.VideoCapture(0)
@@ -400,7 +455,7 @@ async def start_vision_loop(redis_url: str):
 
             pairs = _detection_pairs(results)
             if pairs:
-                h, w = frame.shape[:2]
+                h = _frame_height(frame)
                 for box, obj_id_tensor in pairs:
                     obj_id = _track_id_value(obj_id_tensor)
                     coords = _box_coords(box)
@@ -416,7 +471,7 @@ async def start_vision_loop(redis_url: str):
                     if is_target_dwelling(tracked_objects[obj_id]["first_seen"], current_time, 1.5):
                         if not tracked_objects[obj_id].get("triggered", False):
                             x1, y1, x2, y2 = [max(0, int(c)) for c in coords]
-                            crop = frame[y1:y2, x1:x2]
+                            crop = _crop_frame(frame, x1, y1, x2, y2)
                             attrs = extract_visual_attributes(crop)
 
                             encoded_frame = _encode_frame_b64(frame)
@@ -433,8 +488,8 @@ async def start_vision_loop(redis_url: str):
                             }
 
                             print(f"Vision: Detected live customer ID {obj_id} (prox={prox_desc}). Publishing to Redis.")
-                            await r.publish("CUSTOMER_DETECTED", json.dumps(metadata_packet))
-                            tracked_objects[obj_id]["triggered"] = True
+                            if await _publish_detection(r, metadata_packet):
+                                tracked_objects[obj_id]["triggered"] = True
 
         cap.release()
 

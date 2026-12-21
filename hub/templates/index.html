@@ -539,7 +539,7 @@
                                 {% endif %}
                             </div>
                             <span style="font-size: 0.75em; color: var(--text-muted); white-space: nowrap;">
-                                {{ interaction.timestamp.strftime('%Y-%m-%d %H:%M') }}
+                                {{ interaction.timestamp_text }}
                             </span>
                         </div>
 
@@ -645,7 +645,7 @@
                                 <span style="font-size: 0.75em; color: #047857; margin-left: 4px;">Trigger: {{ promo.trigger_type }}{% if promo.threshold %} ({{ promo.threshold }}){% endif %}</span>
                                 <div style="font-size: 0.75em; color: #4b5563; margin-top: 2px;">{{ promo.description }}</div>
                             </div>
-                            <form method="post" action="/delete_promotion/{{ loop.index0 }}" style="margin: 0;">
+                            <form method="post" action="/delete_promotion/{{ promo._stored_index }}" style="margin: 0;">
                                 <button type="submit" class="btn-danger" style="padding: 2px 7px; font-size: 0.7em;" title="Remove promotion">✕</button>
                             </form>
                         </div>

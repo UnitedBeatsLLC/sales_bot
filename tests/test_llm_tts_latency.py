@@ -41,6 +41,20 @@ def test_non_finite_payloads_degrade_to_zero():
     assert _parse_tts_latency_ms("1e999") == 0
 
 
+def test_direct_non_finite_floats_degrade_to_zero():
+    # int(float("inf")) raises OverflowError, not ValueError: a numeric
+    # payload from a decode_responses client or test fake must not raise
+    # out of the hub-logging task and drop the interaction log.
+    assert _parse_tts_latency_ms(float("inf")) == 0
+    assert _parse_tts_latency_ms(float("-inf")) == 0
+    assert _parse_tts_latency_ms(float("nan")) == 0
+
+
+def test_bool_payload_degrades_to_zero():
+    assert _parse_tts_latency_ms(True) == 0
+    assert _parse_tts_latency_ms(False) == 0
+
+
 def test_negative_latency_clamps_to_zero():
     assert _parse_tts_latency_ms(b"-5") == 0
     assert _parse_tts_latency_ms("-42.7") == 0

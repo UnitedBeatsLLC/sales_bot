@@ -1,81 +1,113 @@
-import os
-import asyncio
+"""Regression: the analytics funnel runs without a live Redis server.
+
+The old version connected to a real Redis in ``asyncSetUp`` (and deleted
+keys in ``asyncTearDown``), so ``pytest tests/`` in CI -- which has no
+Redis service, despite the workflow comment claiming isolated mocks --
+errored before the funnel logic was ever exercised. It also used the
+shared ``data/analytics.db`` file, so a local run mutated real funnel
+state.
+
+These tests run the real ``process_analytics`` loop hermetically: a
+fake Redis client delivers queued ``pmessage`` dicts and records the
+conversion ``incr``, and ``DB_FILE`` is pointed at a ``tmp_path`` file.
+No live Redis or shared database is needed.
+"""
 import json
 import sqlite3
-import unittest
-import redis.asyncio as redis
-from src.analytics import process_analytics, DB_FILE
+
+import src.analytics as analytics
+from src.analytics import process_analytics
 
 
-class TestAnalytics(unittest.IsolatedAsyncioTestCase):
+class _FakePubSub:
+    def __init__(self, messages):
+        self.messages = list(messages)
+        self.patterns = ()
 
-    async def asyncSetUp(self):
-        self.redis = redis.Redis(
-            host=os.environ.get("REDIS_HOST", "localhost"), port=6379, db=0
-        )
-        # Clear DB table
-        conn = sqlite3.connect(DB_FILE)
-        cursor = conn.cursor()
-        cursor.execute("""
-            CREATE TABLE IF NOT EXISTS funnel (
-                session_id INTEGER,
-                node_id TEXT,
-                timestamp TEXT,
-                status TEXT,
-                last_message TEXT,
-                strategy TEXT,
-                PRIMARY KEY (session_id, node_id)
-            )
-        """)
-        cursor.execute("DELETE FROM funnel")
-        conn.commit()
+    async def psubscribe(self, *patterns):
+        self.patterns = patterns
+
+    async def listen(self):
+        for message in self.messages:
+            yield message
+
+
+class _FakeRedis:
+    def __init__(self, messages=()):
+        self.pubsub_obj = _FakePubSub(messages)
+        self.increments = []
+        self.closed = False
+
+    def pubsub(self):
+        return self.pubsub_obj
+
+    async def incr(self, key):
+        self.increments.append(key)
+        return len(self.increments)
+
+    async def aclose(self):
+        self.closed = True
+
+
+def _hermetic(monkeypatch, tmp_path, messages):
+    fake = _FakeRedis(messages)
+    monkeypatch.setattr(
+        analytics, "DB_FILE", str(tmp_path / "data" / "analytics.db")
+    )
+    # process_analytics builds its client via redis.asyncio.Redis.
+    monkeypatch.setattr(analytics.redis, "Redis", lambda *a, **k: fake)
+    return fake
+
+
+def _funnel_row(db_file, session_id):
+    conn = sqlite3.connect(db_file)
+    try:
+        return conn.execute(
+            "SELECT status, node_id, strategy FROM funnel WHERE session_id=?",
+            (session_id,),
+        ).fetchone()
+    finally:
         conn.close()
 
-    async def asyncTearDown(self):
-        await self.redis.delete("metric:total_conversions")
-        await self.redis.aclose()
 
-    async def test_funnel_tracking(self):
-        # Start analytics background task
-        analytics_task = asyncio.create_task(process_analytics())
-        await asyncio.sleep(0.1)  # allow subscription
+async def test_funnel_detection_records_approached(monkeypatch, tmp_path):
+    payload = json.dumps(
+        {"metadata": {"id": 100, "attributes": ["mock test attributes"]},
+         "image_b64": "mock_img"}
+    )
+    fake = _hermetic(monkeypatch, tmp_path, [
+        {"type": "psubscribe", "channel": b"CUSTOMER_DETECTED", "data": b""},
+        # A malformed payload must be skipped, not kill the loop.
+        {"type": "pmessage", "channel": b"CUSTOMER_DETECTED:kiosk_default",
+         "data": b"\xff\xfe not json"},
+        {"type": "pmessage", "channel": b"CUSTOMER_DETECTED:kiosk_default",
+         "data": payload},
+    ])
 
-        # 1. Detection
-        payload = {
-            "metadata": {"id": 100, "attributes": ["mock test attributes"]},
-            "image_b64": "mock_img",
-        }
-        await self.redis.publish("CUSTOMER_DETECTED:kiosk_default", json.dumps(payload))
-        await asyncio.sleep(0.1)
+    await process_analytics()
 
-        conn = sqlite3.connect(DB_FILE)
-        cursor = conn.cursor()
-        cursor.execute("SELECT status FROM funnel WHERE session_id=100")
-        self.assertEqual(cursor.fetchone()[0], "APPROACHED")
-        conn.close()
-
-        # 2. Convert
-        await self.redis.publish(
-            "CUSTOMER_CONVERTED:kiosk_default", json.dumps({"id": 100})
-        )
-        await asyncio.sleep(0.1)
-
-        conn = sqlite3.connect(DB_FILE)
-        cursor = conn.cursor()
-        cursor.execute("SELECT status FROM funnel WHERE session_id=100")
-        self.assertEqual(cursor.fetchone()[0], "CONVERTED")
-        conn.close()
-
-        # Check Redis metric
-        conversions = await self.redis.get("metric:total_conversions")
-        self.assertEqual(int(conversions), 1)
-
-        analytics_task.cancel()
-        try:
-            await analytics_task
-        except asyncio.CancelledError:
-            pass
+    assert fake.pubsub_obj.patterns == analytics.FUNNEL_CHANNEL_PATTERNS
+    row = _funnel_row(analytics.DB_FILE, 100)
+    assert row is not None
+    assert row[0] == "APPROACHED"
+    assert row[1] == "kiosk_default"
+    assert fake.increments == []
+    assert fake.closed is True
 
 
-if __name__ == "__main__":
-    unittest.main()
+async def test_funnel_conversion_advances_and_counts(monkeypatch, tmp_path):
+    detection = json.dumps({"metadata": {"id": 100}, "image_b64": "mock_img"})
+    conversion = json.dumps({"id": 100})
+    fake = _hermetic(monkeypatch, tmp_path, [
+        {"type": "pmessage", "channel": b"CUSTOMER_DETECTED:kiosk_default",
+         "data": detection},
+        {"type": "pmessage", "channel": b"CUSTOMER_CONVERTED:kiosk_default",
+         "data": conversion},
+    ])
+
+    await process_analytics()
+
+    row = _funnel_row(analytics.DB_FILE, 100)
+    assert row is not None
+    assert row[0] == "CONVERTED"
+    assert fake.increments == ["metric:total_conversions"]

@@ -21,9 +21,35 @@ def client():
 def test_read_root(client):
     response = client.get("/")
     assert response.status_code == 200
-    assert "Project Sirens - Dashboard" in response.text
+    # Template title is "Project Sirens | Autonomous Retail Intelligence Hub"
+    # (hub/templates/index.html); the old "Project Sirens - Dashboard" is gone.
+    assert "Project Sirens | Autonomous Retail Intelligence Hub" in response.text
 
-def test_update_system_config(client):
+def test_update_system_config(client, monkeypatch, tmp_path):
+    # Point the config writer at a temp directory (mirrors
+    # test_add_item_and_settings below): this POST used to write the
+    # real config/system_config.json and overwrite the process env,
+    # so a test run left a fake key behind for the real kiosk/LLM to
+    # pick up (the on-disk file holding this test key is that leak).
+    # monkeypatch.setenv registers each var for teardown restore,
+    # which also undoes the handler's direct os.environ writes.
+    import hub.main
+
+    monkeypatch.setattr(
+        hub.main, "get_config_path", lambda filename: str(tmp_path / filename)
+    )
+    monkeypatch.setenv("OPENAI_API_KEY", "before-test")
+    monkeypatch.setenv("USE_MOCK_VISION", "True")
+    monkeypatch.setenv("CAMERA_INDEX", "0")
+
+    real_config = os.path.join(
+        os.path.dirname(__file__), "..", "config", "system_config.json"
+    )
+    real_before = None
+    if os.path.exists(real_config):
+        with open(real_config, "rb") as f:
+            real_before = f.read()
+
     # Make sure we don't accidentally leak real API keys into git
     response = client.post(
         "/update_system_config",
@@ -32,10 +58,23 @@ def test_update_system_config(client):
     assert response.status_code == 200
     assert "test_mock_key_123" in response.text
 
-def test_simulate_detection(client):
-    # Make sure to mock the API key so we don't hit OpenAI in unit tests
-    os.environ["OPENAI_API_KEY"] = ""
-    os.environ["USE_MOCK_VISION"] = "True"
+    # The save landed in the temp file, not the real shared config.
+    import json
+
+    saved = json.loads((tmp_path / "system_config.json").read_text())
+    assert saved["OPENAI_API_KEY"] == "test_mock_key_123"
+    assert saved["USE_MOCK_VISION"] == "True"
+    if real_before is None:
+        assert not os.path.exists(real_config)
+    else:
+        with open(real_config, "rb") as f:
+            assert f.read() == real_before
+
+def test_simulate_detection(client, monkeypatch):
+    # Make sure to mock the API key so we don't hit OpenAI in unit tests.
+    # setenv (not direct assignment) so the values are restored after.
+    monkeypatch.setenv("OPENAI_API_KEY", "")
+    monkeypatch.setenv("USE_MOCK_VISION", "True")
 
     response = client.post(
         "/simulate_detection",
@@ -48,7 +87,9 @@ def test_simulate_detection(client):
     assert response.status_code == 200
     # Our fallback logic triggers on "windbreaker" and returns the "winter coat" line
     assert "winter coat" in response.text
-    assert "Agent Response Generated:" in response.text
+    # Simulated-pitch label in hub/templates/index.html; the old
+    # "Agent Response Generated:" label no longer exists.
+    assert "Generated Autonomous Pitch:" in response.text
 
 def test_add_item_and_settings(client, monkeypatch, tmp_path):
     # Testing that the UI configuration routing handles POST requests gracefully

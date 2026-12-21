@@ -1,1 +1,24 @@
 # TODO
+
+## Blocked — needs Robert
+- [ ] **P0: Privacy direction ruling needed (third-party rights)** — `VISION.md`/`README.md` describe proactive proximity-triggered pitches plus facial-embedding repeat-customer tracking, while `ROADMAP.md` Phase 5 requires explicit opt-in (wake word), removal of facial embeddings, immediate discard of visual attributes, and mic/camera indicators. Code still follows the old model. No ship until Robert rules; consensus is advisory only here.
+- [ ] **P0: Muse.ai thread binding unverified** — Edge CDP `GET /json/list` returns 200; Muse.ai tab `74D3612A…` (`(2) Chat — Bobbi`, `https://muse.ai/`) is present, but whether that thread is bound to this repo is **unknown** (generic title, body not inspected without a CDP driver). Section 2 debate and Section 4 dual-agent sweep stay blocked until Robert confirms/points the thread. Existing tabs untouched.
+- [ ] **Credential location (do not copy value):** untracked `config/system_config.json` holds an `OPENAI_API_KEY` entry (test-pollution key per 2026-12-16 cycle notes). File is now gitignored; move any real key to the vault (Bitwarden) and rotate if it was ever real. Live hub smoke showed `has_openai_key:true` from this file.
+
+## Done this cycle (verified)
+- [x] Shell sandbox recovered via escalated session; git fetch + fast-forward to `origin/main` (`fc47dcf`), submodules restored (`vendor/piper`, `vendor/yolov11-edge`).
+- [x] Test suite green: **529 passed** (`.venv` Python 3.12, minimal deps). Fixed shutdown-thread SIGTERM killing pytest, `_finite_stored_int` float rounding (SQLite max → max+1), bandit arms admitting visitor-controlled framework names, vision `_encode_frame_b64` annotation, and LLM publish-guard source route. One conflicting Dec-14 stream-error expectation was superseded by the Dec-16 publish-guard behavior (see `tests/test_llm_stream_error.py`).
+- [x] Live hub smoke (verified): `GET /api/status` 200 `healthy` v1.5.1; `GET /` 200 with `Hub v1.5.1` badge. Server stopped by PID after the check.
+
+## P1 — verified from code
+- [ ] **Redis payload still embeds base64 JPEG** — `src/vision.py` `_encode_frame_b64` + `frame_data` in the `CUSTOMER_DETECTED` packet (mock and real loops). Open `BACKLOG.md` "Redis Payload Optimization" item; move frames to RAM-disk/file reference. Also entangled with the P0 privacy ruling, so no refactor without Robert's direction.
+
+## P1 — reported in BACKLOG.md, not yet verified in code
+- [ ] Audio queue manager: replace `subprocess` + `aplay` in `audio_output.py` with thread-safe `pyaudio` queue.
+- [ ] API rate-limit handling: exponential backoff/retry for OpenAI HTTP 429 in `llm_client.py`.
+- [ ] SQLite connection pooling in `analytics.py`; semantic caching; TensorRT quantization (see `BACKLOG.md`).
+
+## P2 — long horizon (keep warm, Tier 3)
+- [ ] K3s migration spike, Prometheus/Grafana telemetry dashboard (`BACKLOG.md` Low Priority).
+- [ ] Phase 4 hardware-accelerated local inference; Phase 5 opt-in/anonymization implementation once ruled.
+- [ ] Reconcile ~105 staged `CYCLE_ENTRY_*.md` / `FLEET_*.md` files in the repo root into the fleet report; they are deliberately not committed to this repo.

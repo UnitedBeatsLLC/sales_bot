@@ -42,6 +42,7 @@ Webhook designed to log the completed conversation strings and visual attributes
 - **Description**: Removes an active promotion by its zero-based index and redirects back to the dashboard.
 
 ### 3. `WebSocket /ws/events`
+- **Auth**: Same HTTP Basic credentials as the dashboard (`ADMIN_USER`/`ADMIN_PASS`). The handshake must carry an `Authorization: Basic ...` header (browsers send the cached origin credentials automatically); unauthorized handshakes are closed with code 4401.
 - **Description**: Real-time duplex WebSocket stream. On connection, clients receive live push events broadcast whenever new customer interactions are captured or logged.
 - **Message Type**: JSON
 - **Payload Schema**:

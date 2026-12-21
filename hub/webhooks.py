@@ -93,6 +93,19 @@ class WebhookManager:
         url = self.config.get("url", "")
         return url.strip() if isinstance(url, str) else ""
 
+    def _configured_secret(self):
+        """Webhook secret as text/bytes; a non-string value counts as unset.
+
+        A hand-edited ``config/webhooks.json`` can hold a number, bool, or
+        object where the HMAC secret is expected. ``sign_payload`` already
+        returns ``""`` for those, but the caller still sent that empty
+        string as the ``X-Sirens-Signature`` header, so the CRM received
+        an unsigned dispatch that looked signed. Fail closed: only a
+        string (or bytes, which ``sign_payload`` supports) is a secret.
+        """
+        secret = self.config.get("secret", "")
+        return secret if isinstance(secret, (str, bytes)) else ""
+
     def _timeout_seconds(self) -> float:
         """Dispatch timeout as a positive float; malformed values use 5.0."""
         raw = self.config.get("timeout_seconds", 5.0)
@@ -104,8 +117,18 @@ class WebhookManager:
             return 5.0
         return timeout if math.isfinite(timeout) and timeout > 0 else 5.0
 
-    def save_config(self, new_config: Dict[str, Any]) -> None:
-        """Persists updated webhook configuration to disk."""
+    def save_config(self, new_config: Dict[str, Any]) -> bool:
+        """Persists updated webhook configuration to disk; True only on success.
+
+        A failed write (read-only config dir, disk full) used to be
+        logged and swallowed, so the hub API/form still reported
+        success while the new settings existed only in memory and
+        vanished on restart. Returning the outcome lets callers surface
+        the failure instead of claiming the config was saved, and the
+        in-memory config is rolled back so a failed save does not take
+        effect for dispatch until a restart either.
+        """
+        previous_config = dict(self.config)
         self.config.update(new_config)
         # Writers must not poison the shared file: FastAPI/pydantic parse
         # the form/API strings ``nan``/``inf`` into floats without error,
@@ -114,14 +137,25 @@ class WebhookManager:
         # a negative timeout would fail every dispatch. Normalize at
         # this single choke point, mirroring the read-side fallback.
         self.config["timeout_seconds"] = self._timeout_seconds()
-        config_dir = os.path.dirname(self.config_path)
-        if config_dir:
-            os.makedirs(config_dir, exist_ok=True)
         try:
+            # Serialize before opening the file so a serialization error
+            # cannot truncate the previously saved config.
+            payload = json.dumps(self.config, indent=2)
+            config_dir = os.path.dirname(self.config_path)
+            if config_dir:
+                os.makedirs(config_dir, exist_ok=True)
             with open(self.config_path, "w", encoding="utf-8") as f:
-                json.dump(self.config, f, indent=2)
+                f.write(payload)
         except Exception as e:
+            # A failed save must not take effect in memory either: the
+            # callers now report the failure, but dispatch reads this
+            # dict immediately, so leaving the update in place would
+            # silently enable/redirect the relay until a restart.
+            self.config.clear()
+            self.config.update(previous_config)
             logger.error(f"Failed to save webhook config to {self.config_path}: {e}")
+            return False
+        return True
 
     def sign_payload(self, payload_bytes: bytes, secret: str) -> str:
         """Generates HMAC-SHA256 signature string for outbound payload verification."""
@@ -153,22 +187,45 @@ class WebhookManager:
         asyncio.create_task(self._send_http_request(payload))
         return True
 
+    def _serialize_payload(self, payload) -> Optional[bytes]:
+        """Payload as strict JSON bytes, or None when it cannot be sent.
+
+        ``_send_http_request`` used to ``json.dumps`` outside any guard,
+        so a payload holding a non-serializable value (a set, a datetime,
+        an arbitrary object in ``data``) or a non-finite float raised out
+        of the sender: the background dispatch task died with an
+        unretrieved exception, and the hub's test-dispatch endpoint
+        returned 500 instead of its documented 502. ``allow_nan=False``
+        also keeps bare ``NaN``/``Infinity`` (invalid JSON for the CRM)
+        out of the signed body. Unsendable payloads fail closed as a
+        failed dispatch, mirroring the connection-failure path.
+        """
+        try:
+            return json.dumps(payload, allow_nan=False).encode("utf-8")
+        except (TypeError, ValueError, OverflowError) as e:
+            logger.warning(f"Webhook payload is not serializable JSON: {e}")
+            return None
+
     async def _send_http_request(self, payload: Dict[str, Any]) -> bool:
         """Executes HTTP POST request in an executor thread with timeout and HMAC signature."""
         url = self._configured_url()
-        secret = self.config.get("secret", "")
+        secret = self._configured_secret()
         timeout = self._timeout_seconds()
 
         if not url:
             return False
 
-        raw_payload = json.dumps(payload).encode("utf-8")
+        raw_payload = self._serialize_payload(payload)
+        if raw_payload is None:
+            return False
         headers = {
             "Content-Type": "application/json",
             "User-Agent": "ProjectSirens-Webhook/1.5.0"
         }
         if secret:
-            headers["X-Sirens-Signature"] = self.sign_payload(raw_payload, secret)
+            signature = self.sign_payload(raw_payload, secret)
+            if signature:
+                headers["X-Sirens-Signature"] = signature
 
         def _blocking_post() -> bool:
             try:

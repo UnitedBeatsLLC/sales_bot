@@ -2,6 +2,7 @@ from src.logger import get_logger
 
 logger = get_logger(__name__)
 import asyncio
+from contextlib import closing
 import json
 import math
 import sqlite3
@@ -33,33 +34,57 @@ def _ensure_db_dir():
 
 def init_db():
     _ensure_db_dir()
-    conn = sqlite3.connect(DB_FILE)
-    cursor = conn.cursor()
-    cursor.execute("""
-        CREATE TABLE IF NOT EXISTS funnel (
-            session_id INTEGER,
-            node_id TEXT,
-            timestamp TEXT,
-            status TEXT,
-            last_message TEXT,
-            strategy TEXT,
-            PRIMARY KEY (session_id, node_id)
-        )
-    """)
-    # Add strategy and node_id columns if they don't exist (for migration)
-    try:
-        cursor.execute("ALTER TABLE funnel ADD COLUMN strategy TEXT DEFAULT 'DEFAULT'")
-    except sqlite3.OperationalError:
-        pass  # Column already exists
-    try:
-        cursor.execute(
-            "ALTER TABLE funnel ADD COLUMN node_id TEXT DEFAULT 'kiosk_default'"
-        )
-    except sqlite3.OperationalError:
-        pass
+    # Close on every path: a failed CREATE/ALTER used to skip conn.close().
+    with closing(sqlite3.connect(DB_FILE)) as conn:
+        cursor = conn.cursor()
+        cursor.execute("""
+            CREATE TABLE IF NOT EXISTS funnel (
+                session_id INTEGER,
+                node_id TEXT,
+                timestamp TEXT,
+                status TEXT,
+                last_message TEXT,
+                strategy TEXT,
+                PRIMARY KEY (session_id, node_id)
+            )
+        """)
+        # Add strategy and node_id columns if they don't exist (for migration)
+        try:
+            cursor.execute("ALTER TABLE funnel ADD COLUMN strategy TEXT DEFAULT 'DEFAULT'")
+        except sqlite3.OperationalError:
+            pass  # Column already exists
+        try:
+            cursor.execute(
+                "ALTER TABLE funnel ADD COLUMN node_id TEXT DEFAULT 'kiosk_default'"
+            )
+        except sqlite3.OperationalError:
+            pass
 
-    conn.commit()
-    conn.close()
+        conn.commit()
+
+
+async def _release_pubsub(pubsub) -> None:
+    """Unsubscribe and close a pub/sub, ignoring release failures.
+
+    ``process_analytics`` only closed its client on exit; that does
+    not return the pub/sub's pooled connection (mirrors
+    ``src/llm_client._release_pubsub``, which fixed the same leak in
+    the detection listener), so each stopped/restarted funnel loop
+    leaked one Redis connection. Release must never raise: a Redis
+    hiccup while closing must not fail shutdown, and test fakes or
+    older clients without ``aclose`` must still be usable.
+    Cancellation is not swallowed (it is not an ``Exception``).
+    """
+    for method_name in ("unsubscribe", "aclose"):
+        method = getattr(pubsub, method_name, None)
+        if method is None:
+            continue
+        try:
+            result = method()
+            if hasattr(result, "__await__"):
+                await result
+        except Exception:
+            pass
 
 
 def _parse_event_payload(raw):
@@ -158,41 +183,48 @@ def _detection_strategy(data):
 
 
 def update_funnel(session_id, node_id, status, last_message="", strategy=""):
+    # Coerce at the sqlite boundary, not only in process_analytics: a
+    # direct caller can still pass a container session id (InterfaceError
+    # on bind), a container node/status, or an empty node id, mirroring
+    # the text coercion below. Valid values pass through unchanged.
+    session_id = _coerce_session_id(session_id)
+    node_id = _funnel_text(node_id, "kiosk_default") or "kiosk_default"
+    status = _funnel_text(status)
     last_message = _funnel_text(last_message)
     strategy = _funnel_text(strategy)
     _ensure_db_dir()
-    conn = sqlite3.connect(DB_FILE)
-    cursor = conn.cursor()
     timestamp = datetime.now().isoformat()
+    # Close on every path: a failed INSERT (e.g. funnel table missing)
+    # used to skip conn.close() and leak the connection per funnel event.
+    with closing(sqlite3.connect(DB_FILE)) as conn:
+        cursor = conn.cursor()
+        if strategy:
+            cursor.execute(
+                """
+                INSERT INTO funnel (session_id, node_id, timestamp, status, last_message, strategy)
+                VALUES (?, ?, ?, ?, ?, ?)
+                ON CONFLICT(session_id, node_id) DO UPDATE SET
+                    timestamp=excluded.timestamp,
+                    status=excluded.status,
+                    last_message=excluded.last_message,
+                    strategy=excluded.strategy
+            """,
+                (session_id, node_id, timestamp, status, last_message, strategy),
+            )
+        else:
+            cursor.execute(
+                """
+                INSERT INTO funnel (session_id, node_id, timestamp, status, last_message)
+                VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT(session_id, node_id) DO UPDATE SET
+                    timestamp=excluded.timestamp,
+                    status=excluded.status,
+                    last_message=excluded.last_message
+            """,
+                (session_id, node_id, timestamp, status, last_message),
+            )
 
-    if strategy:
-        cursor.execute(
-            """
-            INSERT INTO funnel (session_id, node_id, timestamp, status, last_message, strategy)
-            VALUES (?, ?, ?, ?, ?, ?)
-            ON CONFLICT(session_id, node_id) DO UPDATE SET
-                timestamp=excluded.timestamp,
-                status=excluded.status,
-                last_message=excluded.last_message,
-                strategy=excluded.strategy
-        """,
-            (session_id, node_id, timestamp, status, last_message, strategy),
-        )
-    else:
-        cursor.execute(
-            """
-            INSERT INTO funnel (session_id, node_id, timestamp, status, last_message)
-            VALUES (?, ?, ?, ?, ?)
-            ON CONFLICT(session_id, node_id) DO UPDATE SET
-                timestamp=excluded.timestamp,
-                status=excluded.status,
-                last_message=excluded.last_message
-        """,
-            (session_id, node_id, timestamp, status, last_message),
-        )
-
-    conn.commit()
-    conn.close()
+        conn.commit()
 
 
 async def process_analytics():
@@ -202,6 +234,7 @@ async def process_analytics():
         "Analytics Microservice listening for funnel events across all nodes..."
     )
 
+    pubsub = None
     try:
         pubsub = r.pubsub()
         # Subscribe to all node events using psubscribe
@@ -272,6 +305,8 @@ async def process_analytics():
     except asyncio.CancelledError:
         logger.info("[Analytics] Cancelled analytics processor.")
     finally:
+        if pubsub is not None:
+            await _release_pubsub(pubsub)
         await r.aclose()
 
 
