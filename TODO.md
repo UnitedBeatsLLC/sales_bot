@@ -10,6 +10,12 @@
 - [x] Test suite green: **529 passed** (`.venv` Python 3.12, minimal deps). Fixed shutdown-thread SIGTERM killing pytest, `_finite_stored_int` float rounding (SQLite max → max+1), bandit arms admitting visitor-controlled framework names, vision `_encode_frame_b64` annotation, and LLM publish-guard source route. One conflicting Dec-14 stream-error expectation was superseded by the Dec-16 publish-guard behavior (see `tests/test_llm_stream_error.py`).
 - [x] Live hub smoke (verified): `GET /api/status` 200 `healthy` v1.5.1; `GET /` 200 with `Hub v1.5.1` badge. Server stopped by PID after the check.
 
+## Cycle 2026-12-21 (verified this pass)
+- [x] Git re-synced: fetch + `pull --ff-only` = already up to date; `jules-*` local/remote branches show zero commits ahead of `main` (nothing stranded); submodules clean.
+- [x] Scoped pytest evidence under severe host CPU saturation (unrelated long-running Python processes at 100k+ CPU-s each): `tests/test_dashboard.py` **2 passed** (115s), `tests/test_vision.py` + `tests/test_hub_shutdown_guard.py` + `tests/test_tray.py` **11 passed** (235s). Full suite and `tests/test_api.py` exceeded 300s windows and were terminated — **not** claimed as passing; the 529-pass figure remains prior-cycle only.
+- [x] Live hub smoke re-verified with Basic auth (defaults `admin`/`password` from `hub/main.py`, env-overridable): `GET /api/status` 200 `healthy` v1.5.1 (`mock_vision:true`, `has_openai_key:true` from the known config location, value never read); `GET /` 200 (96,618 bytes, `Hub v1.5.1` badge); OpenAPI enumerates 29 HTTP paths matching the code route manifest (plus `/ws/events` WebSocket). Unauthenticated requests correctly return 401. Hub stopped by PID.
+- [ ] Full Edge CDP interactive route crawl + Muse.ai dual-agent sweep: still blocked — no CDP driver in this harness to drive the Edge tab, Muse tab `74D3612A…` present (title `Muse`) but thread-to-repo binding **unknown**, no `sales_bot` hub tab open. HTTP-level route enumeration above is the verified substitute this pass.
+
 ## P1 — verified from code
 - [ ] **Redis payload still embeds base64 JPEG** — `src/vision.py` `_encode_frame_b64` + `frame_data` in the `CUSTOMER_DETECTED` packet (mock and real loops). Open `BACKLOG.md` "Redis Payload Optimization" item; move frames to RAM-disk/file reference. Also entangled with the P0 privacy ruling, so no refactor without Robert's direction.
 
