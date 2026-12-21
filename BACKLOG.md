@@ -13,7 +13,7 @@ This backlog outlines the necessary engineering tasks to scale the Project Siren
 
 - [ ] **Semantic Caching Layer:** Integrate `Redisearch` or a local vector DB to cache LLM responses for common visual profiles (e.g., "red jacket", "casual wear") to bypass the LLM API and achieve near-zero latency for frequent profiles.
 - [ ] **TensorRT Quantization:** Convert the YOLOv11 PyTorch model to a TensorRT engine optimized for the Raspberry Pi AI Camera to reduce CPU load and prevent thermal throttling.
-- [ ] **Connection Pooling:** Implement connection pooling for the SQLite database in `analytics.py` to prevent locking issues under high concurrent write loads from multiple kiosks.
+- [x] **Connection Pooling:** SQLite funnel connections in `analytics.py` now mirror `hub/database.py` — WAL journal mode, `synchronous=NORMAL`, 5s busy timeout plus connect timeout via `_connect()`/`_apply_connection_pragmas` — so concurrent kiosk writers queue instead of raising "database is locked". Coverage in `tests/test_analytics_connection.py` — **verified cycle 23 (2026-12-21): 9 passed** with `test_sqlite_close.py` + `test_analytics_db_dir.py` (see `HANDOFF.md`).
 
 ## Low Priority (Long-Term Scaling)
 

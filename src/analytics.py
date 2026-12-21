@@ -32,10 +32,28 @@ def _ensure_db_dir():
         os.makedirs(parent, exist_ok=True)
 
 
+def _connect():
+    # timeout lets a writer wait for a peer's lock instead of failing
+    # immediately with "database is locked" under multi-kiosk load.
+    return sqlite3.connect(DB_FILE, timeout=5.0)
+
+
+def _apply_connection_pragmas(conn):
+    # WAL + busy timeout mirror hub/database.py: readers no longer block
+    # the single writer and concurrent funnel writers queue briefly
+    # instead of raising OperationalError. Applied inside the caller's
+    # closing() block so a failing pragma still closes the connection.
+    cursor = conn.cursor()
+    cursor.execute("PRAGMA journal_mode=WAL")
+    cursor.execute("PRAGMA synchronous=NORMAL")
+    cursor.execute("PRAGMA busy_timeout=5000")
+
+
 def init_db():
     _ensure_db_dir()
     # Close on every path: a failed CREATE/ALTER used to skip conn.close().
-    with closing(sqlite3.connect(DB_FILE)) as conn:
+    with closing(_connect()) as conn:
+        _apply_connection_pragmas(conn)
         cursor = conn.cursor()
         cursor.execute("""
             CREATE TABLE IF NOT EXISTS funnel (
@@ -196,7 +214,8 @@ def update_funnel(session_id, node_id, status, last_message="", strategy=""):
     timestamp = datetime.now().isoformat()
     # Close on every path: a failed INSERT (e.g. funnel table missing)
     # used to skip conn.close() and leak the connection per funnel event.
-    with closing(sqlite3.connect(DB_FILE)) as conn:
+    with closing(_connect()) as conn:
+        _apply_connection_pragmas(conn)
         cursor = conn.cursor()
         if strategy:
             cursor.execute(

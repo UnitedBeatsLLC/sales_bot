@@ -4,7 +4,8 @@
 - Phase 3: Dashboard creation for vendors to manage inventory (Completed).
 - Phase 4: Production deployment on embedded units with hardware-accelerated local inference.
 
-### Phase 5: Privacy, Compliance, and User Agency Enhancements (Upcoming)
+### Phase 5: Privacy, Compliance, and User Agency Enhancements (Upcoming — BLOCKED on Robert's ruling, verified 2026-12-21 cycle 13)
+Status: code still follows the proactive model (`VISION.md` no-trigger pitches; base64 `frame_data` at `src/vision.py:426,487`). No wake-word/opt-in or facial-embedding code exists in `src/`/`hub/` — the facial-tracking claim lives only in `README.md`. No Phase 5 work starts until Robert rules (third-party rights).
 To ensure the system aligns with ethical guidelines and strict privacy laws (GDPR/CCPA), the following features will be prioritized in the next iteration:
 
 1. **Explicit Opt-in Mechanism (Wake Word Integration):**
