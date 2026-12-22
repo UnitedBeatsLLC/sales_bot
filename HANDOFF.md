@@ -488,3 +488,10 @@ In this session, Project Sirens was upgraded across versions **0.7.0** through *
 - Gap audit (verified, no change): Base64 JPEG over Redis still live - src/vision.py:426,487 via _encode_frame_b64, consumed src/llm_client.py:551-556. P0 privacy conflict unchanged, Robert-owned; P1 parked behind it. VERSION.md = 1.5.1; no bump.
 - CDP (verified, full list parsed): 31 targets. Muse tab C77D49B4 ((3) Chat - Bobbi, https://muse.ai/) present; no sales_bot hub tab. Thread binding unknown; tabs untouched, nothing posted.
 - Tiers & next: Tier 1 = Phase 5 ruling + Muse thread binding (Robert-owned). Tier 2 = Redis payload (privacy-gated), semantic-cache/TensorRT, PyAudio (hardware-gated). Tier 3 = K3s/telemetry warm. No deploy/send/billing/credential action. Docs shipped (HANDOFF + TODO, v1.5.1).
+
+## Loop Pass 2026-12-22 (cycle 39, /loop 29m) - verified + docs shipped
+- Git (verified): fetch clean; main = origin/main (0/0) at 2dbbddb. Loop 3788c0cf armed, fire_count 2 - no duplicate.
+- Tests (verified, scoped): 11 passed in 157.48s. Full suite not re-run - 529-pass prior-cycle only.
+- Hub smoke (verified): authed GET /api/status 200 healthy v1.5.1 (mock_vision:true, has_openai_key:true - presence only), unauth 401, GET / 200 (96,617 bytes, badge), 29 paths; stopped by listening PID, port-down confirmed, temp runner removed.
+- CDP (verified): 32 tabs; Muse tab C77D49B4 (Muse, https://muse.ai/) present, no hub tab; binding unknown, nothing posted. P0 privacy + P1 Redis payload unchanged (src/vision.py:426,487; src/llm_client.py:551). VERSION 1.5.1, no bump. No deploy/send/billing/credential action.
+- Tiers: Tier 1 = Phase 5 ruling + Muse binding (Robert). Tier 2 = Redis payload (privacy-gated), cache/TensorRT, PyAudio (hardware). Tier 3 = K3s/telemetry warm.
