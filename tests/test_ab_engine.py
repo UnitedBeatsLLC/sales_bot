@@ -72,6 +72,14 @@ async def test_ab_config_and_reset_endpoints():
     from httpx import AsyncClient, ASGITransport
     import base64
     from hub.main import app
+    from hub.database import init_db
+
+    # ASGITransport does not run the app's lifespan, so the init_db()
+    # the lifespan performs must be called explicitly — otherwise the
+    # endpoints hit a database with no tables on a clean checkout
+    # (this is what kept CI red while local runs passed against a
+    # pre-initialized sirens.db).
+    await init_db()
 
     auth_str = "admin:password"
     b64_auth = base64.b64encode(auth_str.encode()).decode()
@@ -158,6 +166,11 @@ async def test_api_contextual_ab_selection():
     from httpx import AsyncClient, ASGITransport
     import base64
     from hub.main import app
+    from hub.database import init_db
+
+    # See test_ab_config_and_reset_endpoints: ASGITransport skips the
+    # lifespan, so initialize the database explicitly.
+    await init_db()
 
     auth_str = "admin:password"
     b64_auth = base64.b64encode(auth_str.encode()).decode()

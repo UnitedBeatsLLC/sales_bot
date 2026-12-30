@@ -1,4 +1,4 @@
-name: Project Sirens CI/CD
+name: Project Sirens CI
 
 on:
   push:
@@ -30,15 +30,7 @@ jobs:
         # Tests use isolated MockRedis and mock configurations
         pytest tests/ --cov=src --cov=hub --cov-report=xml
 
-  deploy-staging:
-    needs: build-and-test
-    if: github.ref == 'refs/heads/main' && github.event_name == 'push'
-    runs-on: ubuntu-latest
-
-    steps:
-    - name: Trigger Staging Deployment
-      run: |
-        echo "Simulating Staging Deployment for Edge Hardware..."
-        # In a real environment, this would execute an SSH command or Ansible playbook
-        # to push the docker-compose image down to the Raspberry Pi Fleet or Cloud Hub.
-        # Example: ssh user@staging.local 'cd /app && git pull && docker compose up -d'
+  # There is deliberately no deploy job: Sirens is not deployed
+  # anywhere (see README), and the previous "deploy-staging" job —
+  # which only echoed a simulated deployment — was removed
+  # Dec 29, 2026. A green checkmark must mean something real.
