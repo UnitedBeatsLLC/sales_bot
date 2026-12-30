@@ -5,12 +5,20 @@ import os
 import asyncio
 import json
 import math
-import random
 import redis.asyncio as redis
 
 r = redis.Redis(host=os.environ.get("REDIS_HOST", "localhost"), port=6379, db=0)
 
 INVENTORY_FILE = "config/inventory.json"
+
+# Stock assumed for an item whose inventory entry carries no stock
+# figure. Deliberately mid-range: the pricing rules below discount
+# only above 80 and add a scarcity premium only below 5, so the
+# default yields the item's listed price — deterministic, with no
+# invented scarcity or invented discounts. (Before Dec 29, 2026 the
+# fallback was a random 1–100 per publish, so prices and scarcity
+# claims changed every minute with no basis in any stock data.)
+DEFAULT_STOCK_LEVEL = 50
 
 
 def _item_usps(raw):
@@ -40,21 +48,50 @@ def _item_price(raw):
     return result if math.isfinite(result) else None
 
 
-def _stock_level(stock_levels, idx):
-    """Stock for item idx; a missing or unusable value falls back to random.
+def _coerce_stock(raw):
+    """A stock figure as an int, or None when the value is unusable.
 
-    The ``len()``/index sat outside the guard, so a non-sequence
-    ``stock_levels`` (a number, or a dict missing ``idx``) raised
-    TypeError/KeyError out of ``build_dynamic_inventory`` and stopped
-    dynamic pricing for every item, not just the malformed one.
+    Bools and non-finite numbers are rejected, mirroring
+    ``_item_price``: a hand-edited ``true`` or ``NaN`` in the
+    inventory must not become a stock claim.
+    """
+    if isinstance(raw, bool) or raw is None:
+        return None
+    if isinstance(raw, float) and not math.isfinite(raw):
+        return None
+    try:
+        return int(raw)
+    except (TypeError, ValueError, OverflowError):
+        return None
+
+
+def _stock_level(stock_levels, idx, item=None):
+    """Stock for item idx — deterministic, never invented.
+
+    Precedence: an explicit ``stock_levels`` sequence (the caller
+    knows the stock), then the item's own ``stock_level``/``stock``
+    figure from the inventory file, then ``DEFAULT_STOCK_LEVEL``.
+    A missing or unusable value degrades to the next source instead
+    of raising: the ``len()``/index sat outside the guard before, so
+    a non-sequence ``stock_levels`` (a number, or a dict missing
+    ``idx``) raised TypeError/KeyError out of
+    ``build_dynamic_inventory`` and stopped dynamic pricing for
+    every item, not just the malformed one.
     """
     if stock_levels is not None:
         try:
             if idx < len(stock_levels):
-                return int(stock_levels[idx])
+                coerced = _coerce_stock(stock_levels[idx])
+                if coerced is not None:
+                    return coerced
         except (TypeError, ValueError, OverflowError, KeyError, IndexError):
             pass
-    return random.randint(1, 100)
+    if isinstance(item, dict):
+        for key in ("stock_level", "stock"):
+            coerced = _coerce_stock(item.get(key))
+            if coerced is not None:
+                return coerced
+    return DEFAULT_STOCK_LEVEL
 
 
 def build_dynamic_inventory(base_inventory, stock_levels=None):
@@ -82,7 +119,7 @@ def build_dynamic_inventory(base_inventory, stock_levels=None):
         original_price = _item_price(item.get("price_usd"))
         if original_price is None:
             continue
-        stock_level = _stock_level(stock_levels, idx)
+        stock_level = _stock_level(stock_levels, idx, item)
         usps = _item_usps(item.get("unique_selling_points", []))
         if stock_level > 80:
             dynamic_price = round(original_price * 0.85, 2)
