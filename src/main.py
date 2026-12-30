@@ -7,9 +7,8 @@ import sys
 from src.vision import start_vision_loop
 from src.llm_client import handle_events
 from src.audio_output import process_audio_chunks
-from src.audio_input import process_audio_input
+from src.audio_input import process_audio_input, process_microphone_input
 from src.analytics import process_analytics
-from src.dashboard import serve_dashboard
 from src.pos_client import mock_pos_system
 
 import argparse
@@ -71,11 +70,15 @@ async def main():
                 handle_events(),
                 process_audio_chunks(),
                 process_audio_input(),
+                process_microphone_input(),
             ]
         )
 
     if args.mode in ["all", "hub"]:
-        tasks.extend([process_analytics(), serve_dashboard(), mock_pos_system()])
+        # The dashboard is the hub (hub/main.py, its own process). The
+        # retired src/dashboard.py duplicate was archived Dec 29, 2026
+        # (archive/legacy/) — nothing here binds port 8000 anymore.
+        tasks.extend([process_analytics(), mock_pos_system()])
 
     try:
         await run_services(tasks)

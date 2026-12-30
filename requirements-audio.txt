@@ -1,0 +1,7 @@
+# Kiosk audio extras — real speech-to-text (Dec 29, 2026).
+# The core install (requirements.txt) intentionally stays light: these
+# are only needed on a machine that actually opens a microphone.
+# src/audio_input.py imports both lazily and degrades to the debug
+# channel with a clear log line when they are absent.
+faster-whisper>=1.0
+sounddevice>=0.4
