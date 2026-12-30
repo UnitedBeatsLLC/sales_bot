@@ -1,11 +1,14 @@
 """Regression: sqlite connections close even when a query fails.
 
-``src/dashboard.py`` closed its funnel connection only after all three
-queries succeeded, and ``src/analytics.py`` closed only after a
+``src/analytics.py`` closed its funnel connection only after a
 successful commit, so a missing ``funnel`` table (fresh checkout, or
-analytics not yet started) leaked one connection per dashboard request
-/ funnel event. ``verify_health.py`` already closes on every path; the
-sqlite boundaries now do the same via ``contextlib.closing``.
+analytics not yet started) leaked one connection per funnel event.
+``verify_health.py`` already closes on every path; the sqlite
+boundaries now do the same via ``contextlib.closing``.
+
+(The two dashboard variants of these tests were removed Dec 29,
+2026, when the duplicate ``src/dashboard.py`` was retired to
+``archive/legacy/``; the analytics coverage below is unchanged.)
 
 These tests are hermetic: fake connections record ``close()`` and no
 live Redis, network, or API key is needed.
@@ -13,7 +16,6 @@ live Redis, network, or API key is needed.
 import sqlite3
 
 import src.analytics as analytics
-import src.dashboard as dashboard
 
 
 class _FakeCursor:
@@ -48,27 +50,6 @@ class _FakeConnection:
 
 def _install_fake(monkeypatch, module, fake):
     monkeypatch.setattr(module.sqlite3, "connect", lambda *a, **k: fake)
-
-
-async def test_dashboard_closes_connection_when_funnel_query_fails(monkeypatch):
-    fake = _FakeConnection(error=sqlite3.OperationalError("no such table: funnel"))
-    _install_fake(monkeypatch, dashboard, fake)
-
-    html = await dashboard.read_dashboard()
-
-    assert fake.closed is True
-    # The page still renders its degraded funnel instead of raising.
-    assert "Conversion Funnel Metrics" in html
-
-
-async def test_dashboard_closes_connection_on_success(monkeypatch):
-    fake = _FakeConnection(rows=[("APPROACHED", 3), ("ENGAGED", 1)])
-    _install_fake(monkeypatch, dashboard, fake)
-
-    html = await dashboard.read_dashboard()
-
-    assert fake.closed is True
-    assert "data: [3, 1, 0, 0]" in html
 
 
 def test_update_funnel_closes_connection_when_insert_fails(monkeypatch):

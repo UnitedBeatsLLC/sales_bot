@@ -5,9 +5,10 @@ error, and ``json.dump`` then writes bare ``NaN``/``Infinity`` into
 ``config/inventory.json``: strict JSON parsers reject the file, and
 the LLM prompt (which dumps inventory verbatim) renders ``nan%``
 discounts. Readers already degrade non-finite prices to 0; the hub
-``/add_item`` and ``/add_promotion`` forms and the legacy dashboard
-``POST /api/inventory`` must reject them at write time and leave the
-shared config untouched.
+``/add_item`` and ``/add_promotion`` forms must reject them at write
+time and leave the shared config untouched. (The legacy dashboard's
+``POST /api/inventory`` variant of this test was removed Dec 29,
+2026, when ``src/dashboard.py`` was retired to ``archive/legacy/``.)
 """
 import base64
 import json
@@ -15,14 +16,12 @@ import os
 import sys
 
 import pytest
-from fastapi import HTTPException
 from fastapi.testclient import TestClient
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "../")))
 
 import hub.main
 from hub.main import _validated_price, app
-from src import dashboard
 
 
 @pytest.fixture(scope="module")
@@ -89,19 +88,3 @@ def test_add_promotion_rejects_infinite_discount(client, monkeypatch, tmp_path):
 
     assert response.status_code == 200
     assert (tmp_path / "inventory.json").read_text() == original
-
-
-async def test_dashboard_update_inventory_rejects_nan_price(tmp_path, monkeypatch):
-    inv = tmp_path / "inventory.json"
-    inv.write_text(json.dumps({"store_name": "S", "items": []}))
-    monkeypatch.setattr(dashboard, "INVENTORY_FILE", str(inv))
-    payload = dashboard.InventoryUpdate(
-        store_name="S",
-        items=[dashboard.InventoryItem(product_name="W", price_usd=float("nan"), unique_selling_points=[])],
-    )
-
-    with pytest.raises(HTTPException) as excinfo:
-        await dashboard.update_inventory(payload)
-
-    assert excinfo.value.status_code == 422
-    assert json.loads(inv.read_text()) == {"store_name": "S", "items": []}

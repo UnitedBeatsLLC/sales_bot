@@ -301,7 +301,8 @@ def _mutable_config_list(config, key):
 def _display_number(value, default=0.0):
     """Display number as a finite float; malformed or non-finite uses default.
 
-    Mirrors ``src/dashboard._dashboard_price``: a hand-edited inventory
+    Mirrors the retired ``src/dashboard._dashboard_price`` (archived
+    in archive/legacy/, Dec 29, 2026): a hand-edited inventory
     can hold ``nan``/``inf`` (Python's ``json`` accepts bare
     ``NaN``/``Infinity``), which the template rendered verbatim as
     ``$nan``/``nan% OFF``. Bools and junk degrade to the default.
@@ -744,8 +745,9 @@ async def read_root(request: Request, simulated_response: str = "", error_messag
 
     # Interaction history, charts, and bandit stats all read the hub
     # database. The config sections above already degrade to an error
-    # banner instead of failing the page, and the legacy dashboard
-    # (src/dashboard.py) guards its funnel queries the same way; these
+    # banner instead of failing the page, and the retired dashboard
+    # (src/dashboard.py, archived in archive/legacy/) guarded its
+    # funnel queries the same way; these
     # queries did not, so one database hiccup (locked/corrupt sirens.db,
     # missing table on a fresh checkout) returned 500 for the whole
     # dashboard, settings and promotions included. Degrade to empty
