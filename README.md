@@ -79,7 +79,7 @@ Behavior is driven by local JSON in `config/` (`inventory.json`,
 ## Run
 
 ```bash
-git clone --recursive https://github.com/robertpelloni/sales_bot.git
+git clone --recursive https://github.com/UnitedBeatsLLC/sales_bot.git
 cd sales_bot
 export OPENAI_API_KEY=<your key>
 docker compose up --build -d   # Redis + hub + mock edge kiosks

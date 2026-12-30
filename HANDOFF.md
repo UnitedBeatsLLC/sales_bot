@@ -8,7 +8,14 @@ changelog; that history lives in `CHANGELOG.md` and git history.)
 
 ## Where things live
 
-- **Repo:** github.com/robertpelloni/sales_bot (public, Python).
+- **Repo:** github.com/UnitedBeatsLLC/sales_bot (public, Python).
+  Transferred from robertpelloni/sales_bot to the UnitedBeatsLLC org
+  at some point before Dec 29, 2026 (discovered via API redirect
+  during the Dec 29 doc rewrite); the old path still redirects and
+  old remotes still push. GitHub description set Dec 29 (it was
+  empty): "Project Sirens — a proactive conversational sales agent
+  for embedded hardware… Working prototype (v1.5.1), fully tested,
+  not yet deployed."
 - **Working checkout:** `C:\Users\hyper\workspace\sales_bot` on the
   Windows machine "pink" — HEAD `5ebd76b`, tree fully clean, pushed.
 - **Fleet session:** a Muse session maintains this project from
