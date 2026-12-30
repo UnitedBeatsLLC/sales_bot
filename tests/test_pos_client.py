@@ -12,20 +12,31 @@ is pointed at a ``tmp_path`` inventory. No live Redis is needed.
 import asyncio
 import json
 
+import fakeredis.aioredis
+
 import src.pos_client as pos_client
 from src.pos_client import mock_pos_system
 
 
-class _FakeRedis:
-    def __init__(self):
-        self.values = {}
-        self.closed = False
+class _FakeRedis(fakeredis.aioredis.FakeRedis):
+    """A real fakeredis client (full protocol behavior, in-process),
+    instrumented only to record that the POS loop closed it.
 
-    async def set(self, key, value):
-        self.values[key] = value
+    This replaced a hand-rolled stub on Dec 29, 2026: the stub stored
+    strings in a dict, so serialization/typing bugs in what the loop
+    publishes could not surface. fakeredis speaks the actual Redis
+    protocol, so the suite no longer needs a live server for this
+    either (the Dec 2026 approved fix for the chronically
+    environment-failing pricing tests).
+    """
+
+    def __init__(self):
+        super().__init__()
+        self.closed = False
 
     async def aclose(self):
         self.closed = True
+        await super().aclose()
 
 
 def _hermetic(monkeypatch, tmp_path, inventory=None):
@@ -40,7 +51,7 @@ def _hermetic(monkeypatch, tmp_path, inventory=None):
 
 async def _wait_for_first_write(fake):
     for _ in range(100):
-        if fake.values:
+        if await fake.get("live_inventory") is not None:
             return
         await asyncio.sleep(0.01)
     raise AssertionError("POS loop never published live_inventory")
@@ -69,7 +80,7 @@ async def test_dynamic_pricing_publishes_live_inventory(monkeypatch, tmp_path):
     finally:
         await _stop(task)
 
-    inventory = json.loads(fake.values["live_inventory"])
+    inventory = json.loads(await fake.get("live_inventory"))
     assert inventory["store_name"] == "Test Store"
     assert len(inventory["items"]) == 1
     first_item = inventory["items"][0]
@@ -87,7 +98,7 @@ async def test_missing_inventory_publishes_nothing_and_survives(monkeypatch, tmp
     try:
         await asyncio.sleep(0.1)
         assert not task.done()
-        assert fake.values == {}
+        assert await fake.get("live_inventory") is None
     finally:
         await _stop(task)
 
