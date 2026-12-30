@@ -5,3 +5,7 @@
 # channel with a clear log line when they are absent.
 faster-whisper>=1.0
 sounddevice>=0.4
+# faster-whisper's decode path breaks against PyAV >= 17
+# (metadata_errors kwarg); verified working with av 16.0.1 on
+# the Dec 29, 2026 pink spike.
+av>=14,<17
